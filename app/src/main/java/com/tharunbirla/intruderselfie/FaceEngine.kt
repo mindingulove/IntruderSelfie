@@ -36,8 +36,25 @@ internal fun similarity(a: FloatArray, b: FloatArray): Double =
 
 internal const val OWNER = "Me"
 internal const val NOT_RECOGNIZED = "Not recognized"
-internal data class FaceResult(val summary: String, val alert: Boolean = false,
-                               val tag: String = NOT_RECOGNIZED)
+internal data class FaceResult(val summary: String, val alertTitle: String? = null,
+                               val tag: String = NOT_RECOGNIZED) {
+    val alert get() = alertTitle != null
+}
+
+internal fun faceAlertTitle(matches: List<String?>): String? {
+    val names = matches.filterNotNull().filterNot { it == OWNER }.distinctBy(::personKey)
+    val unknown = matches.count { it == null }
+    if (names.isEmpty()) return when (unknown) {
+        0 -> null
+        1 -> "Unrecognized face detected"
+        else -> "$unknown unrecognized faces detected"
+    }
+    val subjects = names.toMutableList()
+    if (unknown > 0) subjects.add(if (unknown == 1) "an unrecognized face" else "$unknown unrecognized faces")
+    val text = if (subjects.size == 1) subjects.single()
+        else subjects.dropLast(1).joinToString(", ") + " and " + subjects.last()
+    return "$text detected"
+}
 
 internal typealias Profiles = Map<String, List<FloatArray>>
 
@@ -51,7 +68,7 @@ internal fun matchFaces(profiles: Profiles, faces: List<FloatArray>): FaceResult
     if (faces.isEmpty()) return FaceResult("No face detected")
     val matches = faces.map { profiles.bestMatch(it) }
     return FaceResult(matches.joinToString { it?.key ?: "Unknown" },
-        OWNER in profiles && matches.any { it?.key != OWNER },
+        if (OWNER in profiles) faceAlertTitle(matches.map { it?.key }) else null,
         matches.filterNotNull().maxByOrNull { it.value }?.key ?: NOT_RECOGNIZED)
 }
 
@@ -290,7 +307,7 @@ internal object FaceEngine {
         val vectors = extract(context, source)
         // Automatic samples may improve the gallery but cannot suppress security alerts.
         val result = matchFaces(profiles, vectors)
-        result.copy(alert = matchFaces(profiles(context, confirmedOnly = true), vectors).alert)
+        result.copy(alertTitle = matchFaces(profiles(context, confirmedOnly = true), vectors).alertTitle)
     }.getOrElse {
         Log.w("FaceEngine", "Could not analyze photo", it)
         FaceResult("Analysis unavailable")

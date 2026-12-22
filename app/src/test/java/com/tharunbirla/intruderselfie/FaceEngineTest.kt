@@ -24,8 +24,16 @@ class FaceEngineTest {
     }
 
     @Test fun otherFacesTriggerEvenBesideOwner() {
-        assertEquals(FaceResult("Alex", true, "Alex"), matchFaces(people, listOf(friend)))
-        assertEquals(FaceResult("Me, Unknown", true, OWNER), matchFaces(people, listOf(me, unknown)))
+        assertEquals(FaceResult("Alex", "Alex detected", "Alex"), matchFaces(people, listOf(friend)))
+        assertEquals(FaceResult("Me, Unknown", "Unrecognized face detected", OWNER), matchFaces(people, listOf(me, unknown)))
+    }
+
+    @Test fun notificationsNameOtherPeopleAndCountUnknowns() {
+        assertEquals("Alex and an unrecognized face detected",
+            matchFaces(people, listOf(me, friend, unknown)).alertTitle)
+        assertEquals("Alex and Jo detected", faceAlertTitle(listOf(OWNER, "Alex", "Jo", "ALEX")))
+        assertEquals("2 unrecognized faces detected", faceAlertTitle(listOf(null, null)))
+        assertNull(faceAlertTitle(listOf(OWNER)))
     }
 
     @Test fun noAlertWithoutFaceOrOwnerProfile() {

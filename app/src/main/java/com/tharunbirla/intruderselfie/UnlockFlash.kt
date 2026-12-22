@@ -30,12 +30,20 @@ internal class UnlockFlash(private val context: Context) : SensorEventListener {
     private var overlay: View? = null
     private var finished = false
 
-    fun start(requested: Boolean) {
+    private var sampledAt = 0L
+    fun recentLux() = lux?.takeIf { android.os.SystemClock.elapsedRealtime() - sampledAt in 0L..1500L }
+
+    fun start(requested: Boolean, initialLux: Float? = null) {
         enabled = requested && Settings.canDrawOverlays(context)
         status = when {
             enabled -> "No light reading"
             requested -> "Permission missing"
             else -> "Off"
+        }
+        if (initialLux != null) {
+            lux = initialLux
+            if (enabled) showIfDark()
+            return
         }
         val sensor = sensors.getDefaultSensor(Sensor.TYPE_LIGHT) ?: return
         sensors.registerListener(this, sensor, SensorManager.SENSOR_DELAY_FASTEST, main)
@@ -45,6 +53,7 @@ internal class UnlockFlash(private val context: Context) : SensorEventListener {
     override fun onSensorChanged(event: SensorEvent) {
         if (finished || lux != null) return
         lux = event.values.firstOrNull()?.takeIf { it.isFinite() && it >= 0f } ?: return
+        sampledAt = event.timestamp / 1_000_000L
         sensors.unregisterListener(this)
         if (enabled) showIfDark()
     }
@@ -108,3 +117,8 @@ internal fun flashStrength(lux: Float?): Float {
     if (!isLowLight(lux)) return 0f
     return 1f - .65f * ((requireNotNull(lux) - 1f) / 9f).coerceIn(0f, 1f)
 }
+
+
+// Let the exposure settle longer when the screen is illuminating the subject.
+internal fun selfieWarmupMs(lux: Float?, flashEnabled: Boolean): Long =
+    if (flashEnabled && (lux == null || isLowLight(lux))) 120L else 65L

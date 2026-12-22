@@ -45,6 +45,7 @@ class IntruderDetectionService : Service() {
 
     private var previewReader: ImageReader? = null
     private var flash: UnlockFlash? = null
+    private var wakeLight: UnlockFlash? = null
 
     private val prefs by lazy { getSharedPreferences(AppConstants.PREFS_NAME, MODE_PRIVATE) }
     private var locationEnabled = false
@@ -56,6 +57,15 @@ class IntruderDetectionService : Service() {
     // Dynamic BroadcastReceiver for ACTION_USER_PRESENT
     private val unlockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_SCREEN_ON || intent.action == Intent.ACTION_SCREEN_OFF) {
+                wakeLight?.finish()
+                wakeLight = null
+                if (intent.action == Intent.ACTION_SCREEN_ON && prefs.getBoolean(AppConstants.KEY_FLASH, false)) {
+                    // Read light while the lock screen is up. No overlay or camera until the event.
+                    wakeLight = UnlockFlash(this@IntruderDetectionService).apply { start(false) }
+                }
+                return
+            }
             if (intent.action == Intent.ACTION_USER_PRESENT) {
                 if (!prefs.getBoolean(AppConstants.KEY_APP_ENABLED, true)) return
                 val event = UnlockEvent(System.currentTimeMillis(), true)
@@ -69,8 +79,11 @@ class IntruderDetectionService : Service() {
         if (backgroundThread != null) return // History still records overlapping attempts.
         trigger = event
         try {
+            val recentLux = wakeLight?.recentLux()
+            wakeLight?.finish()
+            wakeLight = null
             flash = UnlockFlash(this).apply {
-                start(prefs.getBoolean(AppConstants.KEY_FLASH, false))
+                start(prefs.getBoolean(AppConstants.KEY_FLASH, false), recentLux)
             }
             if (locationEnabled) {
                 val sample = UnlockLocation(this)
@@ -92,7 +105,10 @@ class IntruderDetectionService : Service() {
         updateForeground()
 
         // Register the dynamic receiver
-        val filter = IntentFilter(Intent.ACTION_USER_PRESENT)
+        val filter = IntentFilter(Intent.ACTION_USER_PRESENT).apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
         registerReceiver(unlockReceiver, filter)
         UnlockHistory.onFailedAttempt = ::captureAttempt
         Log.d(TAG, "Dynamically registered UnlockBroadcastReceiver.")
@@ -122,7 +138,7 @@ class IntruderDetectionService : Service() {
         ))
     }
 
-    private fun notifyOtherFace() {
+    private fun notifyOtherFace(title: String, event: UnlockEvent) {
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) return
@@ -130,10 +146,19 @@ class IntruderDetectionService : Service() {
         val open = PendingIntent.getActivity(this, 0,
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val notification = NotificationCompat.Builder(this, if (silent) "quiet_face" else "other_face")
+        val channel = if (silent) "quiet_face" else "other_face"
+        val redacted = NotificationCompat.Builder(this, channel)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("Possible other face at screen lock")
-            .setContentText("Review the latest selfie in your gallery.")
+            .setContentTitle("Face alert")
+            .setContentText("Review the latest selfie in Gallery.")
+            .build()
+        val detail = if (event.unlocked) "Screen unlocked" else "Failed unlock attempt"
+        val notification = NotificationCompat.Builder(this, channel)
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setContentTitle(title)
+            .setContentText(detail)
+            .setStyle(NotificationCompat.BigTextStyle().setBigContentTitle(detail).bigText(title))
+            .setPublicVersion(redacted)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setContentIntent(open)
             .setAutoCancel(true)
@@ -313,9 +338,9 @@ class IntruderDetectionService : Service() {
                                     }.build()
 
                                     // Capture
-                                    network = if (prefs.getBoolean(AppConstants.KEY_NETWORK, false)) currentNetwork() else null
                                     capturedAt = System.currentTimeMillis()
                                     session.capture(captureRequest, captureCallback, backgroundHandler)
+                                    network = if (prefs.getBoolean(AppConstants.KEY_NETWORK, false)) currentNetwork() else null
 
                                 } catch (e: CameraAccessException) {
                                     Log.e(TAG, "Capture error: ${e.message}")
@@ -324,7 +349,7 @@ class IntruderDetectionService : Service() {
                                     Log.e(TAG, "Session closed before capture: ${e.message}")
                                     stopCameraResources()
                                 }
-                            }, 320) // Allow preview exposure to settle under the screen light.
+                            }, selfieWarmupMs(flash?.lux, prefs.getBoolean(AppConstants.KEY_FLASH, false)))
 
                         } catch (e: CameraAccessException) {
                             Log.e(TAG, "Session access error: ${e.message}")
@@ -426,8 +451,8 @@ class IntruderDetectionService : Service() {
                 contentValues.put(MediaStore.MediaColumns.IS_PENDING, 0) // Mark as not pending
                 resolver.update(uri, contentValues, null, null)
             }
-            if (faces.alert && prefs.getBoolean(AppConstants.KEY_ALERT, true)) {
-                runCatching { notifyOtherFace() }
+            if (faces.alertTitle != null && prefs.getBoolean(AppConstants.KEY_ALERT, true)) {
+                runCatching { notifyOtherFace(faces.alertTitle, event) }
                     .onFailure { Log.w(TAG, "Face alert unavailable", it) }
             }
 
@@ -466,6 +491,7 @@ class IntruderDetectionService : Service() {
 
 
     override fun onDestroy() {
+        wakeLight?.finish()
         UnlockHistory.onFailedAttempt = null
         super.onDestroy()
         Log.d(TAG, "Service destroyed.")
