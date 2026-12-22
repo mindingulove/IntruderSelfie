@@ -49,7 +49,7 @@ class IntruderDetectionService : Service() {
     private val prefs by lazy { getSharedPreferences(AppConstants.PREFS_NAME, MODE_PRIVATE) }
     private var locationEnabled = false
     private var location: UnlockLocation? = null
-    private var unlockedAt = 0L
+    private lateinit var trigger: UnlockEvent
     private var capturedAt = 0L
     private val main = Handler(Looper.getMainLooper())
 
@@ -57,24 +57,31 @@ class IntruderDetectionService : Service() {
     private val unlockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_USER_PRESENT) {
-                Log.d(TAG, "Device unlocked! Starting camera capture.")
-                // Prevent multiple captures if multiple unlocks happen fast
-                if (backgroundThread == null) {
-                    unlockedAt = System.currentTimeMillis()
-                    flash = UnlockFlash(this@IntruderDetectionService).apply {
-                        start(prefs.getBoolean(AppConstants.KEY_FLASH, false))
-                    }
-                    if (locationEnabled) {
-                        val sample = UnlockLocation(context)
-                        location = sample
-                        sample.start(context)
-                        main.postDelayed({ sample.stop() }, 5000)
-                    }
-                    openFrontCamera()
-                } else {
-                    Log.d(TAG, "Camera already open, skipping capture.")
-                }
+                if (!prefs.getBoolean(AppConstants.KEY_APP_ENABLED, true)) return
+                val event = UnlockEvent(System.currentTimeMillis(), true)
+                UnlockHistory.record(context, event)
+                captureAttempt(event)
             }
+        }
+    }
+
+    private fun captureAttempt(event: UnlockEvent) {
+        if (backgroundThread != null) return // History still records overlapping attempts.
+        trigger = event
+        try {
+            flash = UnlockFlash(this).apply {
+                start(prefs.getBoolean(AppConstants.KEY_FLASH, false))
+            }
+            if (locationEnabled) {
+                val sample = UnlockLocation(this)
+                location = sample
+                sample.start(this)
+                main.postDelayed({ sample.stop() }, 5000)
+            }
+            openFrontCamera()
+        } catch (e: Exception) {
+            Log.w(TAG, "Camera unavailable for this attempt", e)
+            stopCameraResources()
         }
     }
 
@@ -87,6 +94,7 @@ class IntruderDetectionService : Service() {
         // Register the dynamic receiver
         val filter = IntentFilter(Intent.ACTION_USER_PRESENT)
         registerReceiver(unlockReceiver, filter)
+        UnlockHistory.onFailedAttempt = ::captureAttempt
         Log.d(TAG, "Dynamically registered UnlockBroadcastReceiver.")
     }
 
@@ -124,7 +132,7 @@ class IntruderDetectionService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val notification = NotificationCompat.Builder(this, if (silent) "quiet_face" else "other_face")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("Possible other face at unlock")
+            .setContentTitle("Possible other face at screen lock")
             .setContentText("Review the latest selfie in your gallery.")
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setContentIntent(open)
@@ -137,7 +145,12 @@ class IntruderDetectionService : Service() {
     private fun updateForeground() {
         locationEnabled = prefs.getBoolean(AppConstants.KEY_LOCATION, false) && hasLocationPermission()
         val camera = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-        if (locationEnabled) {
+        val wifi = prefs.getBoolean(AppConstants.KEY_NETWORK, false) && hasFineLocation()
+        if (!locationEnabled) {
+            location?.stop()
+            location = null
+        }
+        if (locationEnabled || wifi) {
             try {
                 ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(),
                     camera or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
@@ -159,7 +172,7 @@ class IntruderDetectionService : Service() {
             .setOnlyAlertOnce(true)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentTitle("Intruder Selfie Running")
-            .setContentText(if (locationEnabled) "Saving unlock selfies with location" else "Monitoring for screen unlocks...")
+            .setContentText(if (locationEnabled) "Saving unlock selfies with location" else "Monitoring screen lock events")
             .build()
     }
 
@@ -254,13 +267,15 @@ class IntruderDetectionService : Service() {
 
         val still = ImageReader.newInstance(largest.width, largest.height, ImageFormat.JPEG, 1)
         imageReader = still
+        val event = trigger
+        var network: String? = null
         still.setOnImageAvailableListener({ reader ->
             flash?.finish()
             val bytes = reader.acquireNextImage()?.use { img ->
                 val buffer = img.planes[0].buffer
                 ByteArray(buffer.remaining()).also { buffer.get(it) }
             }
-            if (bytes != null) savePhoto(bytes) else stopCameraResources()
+            if (bytes != null) savePhoto(bytes, event, network) else stopCameraResources()
         }, backgroundHandler)
 
         val outputs = listOf(preview.surface, still.surface)
@@ -280,7 +295,7 @@ class IntruderDetectionService : Service() {
 
                             // Start repeating to run AE
                             session.setRepeatingRequest(previewRequest, null, backgroundHandler)
-                            flash?.scheduleDuringWarmup()
+
 
                             // 2. Schedule the actual capture after delay
                             backgroundHandler?.postDelayed({
@@ -298,6 +313,7 @@ class IntruderDetectionService : Service() {
                                     }.build()
 
                                     // Capture
+                                    network = if (prefs.getBoolean(AppConstants.KEY_NETWORK, false)) currentNetwork() else null
                                     capturedAt = System.currentTimeMillis()
                                     session.capture(captureRequest, captureCallback, backgroundHandler)
 
@@ -308,7 +324,7 @@ class IntruderDetectionService : Service() {
                                     Log.e(TAG, "Session closed before capture: ${e.message}")
                                     stopCameraResources()
                                 }
-                            }, 1000) // 1 second delay for AE convergence
+                            }, 320) // Allow preview exposure to settle under the screen light.
 
                         } catch (e: CameraAccessException) {
                             Log.e(TAG, "Session access error: ${e.message}")
@@ -370,8 +386,8 @@ class IntruderDetectionService : Service() {
     /* -------------------------------------------------- */
     /* Save JPEG to MediaStore                            */
     /* -------------------------------------------------- */
-    private fun savePhoto(bytes: ByteArray) {
-        val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(capturedAt))
+    private fun savePhoto(bytes: ByteArray, event: UnlockEvent, network: String?) {
+        val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(capturedAt))
         val fileName = "IMG_$timeStamp.jpg"
 
         val contentValues = ContentValues().apply {
@@ -403,7 +419,7 @@ class IntruderDetectionService : Service() {
             outputStream.close()
             outputStream = null
             val faces = FaceEngine.analyze(applicationContext, bytes)
-            flash?.let { recordCapture(uri, fileName, unlockedAt, capturedAt, it, location, faces) }
+            flash?.let { recordCapture(uri, fileName, event, capturedAt, it, location, faces, network) }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 contentValues.clear()
@@ -450,6 +466,7 @@ class IntruderDetectionService : Service() {
 
 
     override fun onDestroy() {
+        UnlockHistory.onFailedAttempt = null
         super.onDestroy()
         Log.d(TAG, "Service destroyed.")
         // Unregister the receiver when the service is destroyed

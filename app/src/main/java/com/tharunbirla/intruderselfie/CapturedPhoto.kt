@@ -31,3 +31,5 @@ data class CapturedPhoto(
         return uri.hashCode()
     }
 }
+
+internal val CapturedPhoto.markKey get() = "$uri@$timestamp"

@@ -9,8 +9,14 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.draw.clip
+import androidx.compose.material.icons.filled.Face
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.FaceRetouchingNatural
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.*
@@ -26,14 +32,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun FacesScreen(viewModel: MainViewModel, modifier: Modifier) {
+internal fun FacesScreen(viewModel: MainViewModel, modifier: Modifier, albums: Map<String, List<CapturedPhoto>>,
+                         openAlbum: (String) -> Unit, suggestions: List<String>,
+                         captured: List<CapturedPhoto>, hiddenPhotos: Set<String>, labels: Map<String, String>) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences(AppConstants.PREFS_NAME, Context.MODE_PRIVATE) }
     val scope = rememberCoroutineScope()
-    var names by remember { mutableStateOf(emptyList<String>()) }
-    var pending by rememberSaveable { mutableStateOf("") }
-    var name by rememberSaveable { mutableStateOf("") }
+    var profiles by remember { mutableStateOf<Profiles>(emptyMap()) }
+    var thumbnails by remember { mutableStateOf(emptyMap<String, List<android.graphics.Bitmap?>>()) }
+    var automatic by remember { mutableStateOf(emptySet<Int>()) }
+    val names = profiles.keys.toList()
     var busy by remember { mutableStateOf(true) }
     var message by remember { mutableStateOf("") }
     var silent by remember { mutableStateOf(prefs.getBoolean(AppConstants.KEY_SILENT, true)) }
@@ -46,20 +56,43 @@ internal fun FacesScreen(viewModel: MainViewModel, modifier: Modifier) {
         allowed = NotificationManagerCompat.from(context).areNotificationsEnabled()
         onPauseOrDispose { }
     }
-    LaunchedEffect(Unit) {
-        runCatching { withContext(Dispatchers.IO) { FaceEngine.names(context) } }
-            .onSuccess { names = it }
+    suspend fun reload() {
+        val data = withContext(Dispatchers.IO) {
+            Triple(FaceEngine.profiles(context), FaceEngine.thumbnails(context), FaceEngine.automaticIndices(context))
+        }
+        profiles = data.first
+        thumbnails = data.second
+        automatic = data.third
+    }
+    val revision by FaceEngine.revision.collectAsState()
+    LaunchedEffect(revision) {
+        runCatching { reload() }
             .onFailure { message = "Could not load profiles." }
         busy = false
     }
-    fun update(label: String, uri: Uri?, samples: List<Candidate> = emptyList()) {
+    fun update(label: String, uri: Uri?, samples: List<Candidate> = emptyList(), from: String? = null, removeIndex: Int? = null) {
         busy = true
         message = ""
         scope.launch {
             try {
-                names = withContext(Dispatchers.IO) { FaceEngine.update(context, label, uri, samples) }
-                message = if (uri == null && samples.isEmpty()) "Profile removed." else "Saved profile for $label."
-                if (label != OWNER) name = ""
+                val enrollment = withContext(Dispatchers.IO) {
+                    if (samples.size == 1 && uri == null && from == null && removeIndex == null) {
+                        return@withContext FaceEngine.enrollSample(context, label, samples.single())
+                    }
+                    if (removeIndex != null) FaceEngine.removeSample(context, OWNER, removeIndex,
+                        label.takeUnless { it == OWNER })
+                    else if (from != null) FaceEngine.rename(context, from, label)
+                    else FaceEngine.update(context, label, uri, samples)
+                    null
+                }
+                viewModel.restoreSavedFaces(samples, label)
+                reload()
+                message = enrollment ?: when {
+                    removeIndex != null && label == OWNER -> "Sample removed."
+                    from == null && uri == null && samples.isEmpty() -> "Profile removed."
+                    label == OWNER -> "Saved. ${profiles[OWNER]?.size ?: 0} samples in Myself."
+                    else -> "Saved profile for $label."
+                }
                 if (label == OWNER && (uri != null || samples.isNotEmpty()) && alerts && !allowed && Build.VERSION.SDK_INT >= 33) {
                     permission.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
@@ -70,12 +103,31 @@ internal fun FacesScreen(viewModel: MainViewModel, modifier: Modifier) {
             } catch (e: LinkageError) {
                 message = "Face recognition unavailable on this device."
             } finally {
+                if (samples.size == 1 && message.isNotEmpty()) {
+                    android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_SHORT).show()
+                }
                 busy = false
             }
         }
     }
+    var choices by remember { mutableStateOf(emptyList<Candidate>()) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null && pending.isNotBlank()) update(pending, uri)
+        if (uri != null) scope.launch {
+            busy = true
+            val faces = withContext(Dispatchers.IO) {
+                runCatching { FaceEngine.scan(context, uri) }.getOrDefault(emptyList())
+            }
+            busy = false
+            when (faces.size) {
+                0 -> message = "No face detected. Try another photo."
+                1 -> update(OWNER, null, faces)
+                else -> choices = faces
+            }
+        }
+    }
+    if (choices.isNotEmpty()) PickMyFace(choices, { choices = emptyList() }) {
+        choices = emptyList()
+        update(OWNER, null, listOf(it))
     }
 
     var scanning by remember { mutableStateOf(false) }
@@ -85,22 +137,48 @@ internal fun FacesScreen(viewModel: MainViewModel, modifier: Modifier) {
             update(OWNER, null, it)
         })
     }
-    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("My face", style = MaterialTheme.typography.titleLarge)
-        Text("Choose a clear, front-facing photo of yourself. Face templates stay on this device. Matches can be wrong.",
-            style = MaterialTheme.typography.bodyMedium)
-        Text("Scan once with glasses and once without. Keep up to 12 recent samples per person.",
-            style = MaterialTheme.typography.bodySmall)
-        Button(onClick = { scanning = true }, enabled = !busy) { Text("Scan my face") }
-        OutlinedButton(onClick = { pending = OWNER; picker.launch("image/*") }, enabled = !busy) {
-            Text(if (OWNER in names) "Add another photo" else "Add my face")
-        }
-        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (message.isNotEmpty()) Text(message, color = MaterialTheme.colorScheme.primary)
-        GalleryFaces(busy, names) { label, candidate -> update(label, null, listOf(candidate)) }
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp)) {
+    val mine = thumbnails[OWNER].orEmpty()
+    var moving by remember { mutableStateOf<Int?>(null) }
+    moving?.let { index ->
+        var newName by remember { mutableStateOf("") }
+        AlertDialog(onDismissRequest = { moving = null }, title = { Text("Move sample to Other people") },
+            text = { OutlinedTextField(newName, { newName = it.take(40) }, singleLine = true,
+                label = { Text("Name") }) },
+            confirmButton = { TextButton(enabled = newName.isNotBlank() &&
+                !newName.trim().equals(OWNER, true) && !newName.trim().equals("Unknown", true),
+                onClick = { update(newName.trim(), null, removeIndex = index); moving = null }) { Text("Save name") } },
+            dismissButton = { TextButton(onClick = { moving = null }) { Text("Cancel") } })
+    }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    GalleryFaces(viewModel.faceGallery, busy, profiles, thumbnails.mapValues { it.value.lastOrNull() }.filterValues { it != null }
+        .mapValues { requireNotNull(it.value) }, modifier,
+        albums = albums, openAlbum = openAlbum, suggestions = suggestions,
+        captured = captured, hiddenPhotos = hiddenPhotos, labels = labels,
+        viewModel = viewModel,
+        assign = { sources, target, samples ->
+            busy = true
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) { FaceEngine.assign(context, sources, target, samples) }
+                    if (target != null) viewModel.restoreSavedFaces(samples, target)
+                    reload()
+                    message = if (target == null) "Labels cleared." else "Saved as $target."
+                } catch (e: Exception) {
+                    message = "Could not update selected faces."
+                } finally {
+                    busy = false
+                }
+            }
+        },
+        remove = { update(it, null) },
+        rename = { old, new -> update(new, null, from = old) },
+        save = { label, candidate -> update(label, null, listOf(candidate)) },
+        header = {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Myself", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall)
+            Text("${mine.size} saved", color = MaterialTheme.colorScheme.primary,
+                style = MaterialTheme.typography.labelLarge)
+            SettingsButton("Myself") {
                 PreferenceRow("Notify when another face appears", alerts) {
                     alerts = it
                     prefs.edit().putBoolean(AppConstants.KEY_ALERT, it).apply()
@@ -125,28 +203,53 @@ internal fun FacesScreen(viewModel: MainViewModel, modifier: Modifier) {
                 }) { Text("Notifications blocked · Open settings") }
             }
         }
-        Text("People", style = MaterialTheme.typography.titleLarge)
-        names.sortedBy { it != OWNER }.forEach { label ->
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(label, Modifier.weight(1f))
-                IconButton(enabled = !busy, onClick = { update(label, null) }) {
-                    Icon(Icons.Default.Delete, "Remove $label")
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Button(onClick = { scanning = true }, enabled = !busy, modifier = Modifier.weight(1f)) {
+                Icon(Icons.Default.FaceRetouchingNatural, null)
+                Spacer(Modifier.width(8.dp))
+                Text("3D scan")
+            }
+            OutlinedButton(onClick = { picker.launch("image/*") },
+                enabled = !busy, modifier = Modifier.weight(1f)) {
+                Icon(Icons.Default.PhotoLibrary, null)
+                Spacer(Modifier.width(8.dp))
+                Text("Photo")
+            }
+        }
+        Text("Up to 12 strong Gallery matches are added automatically. Marking a photo Me uses the same match threshold.",
+            style = MaterialTheme.typography.bodySmall)
+        if (mine.isNotEmpty()) {
+            OutlinedCard(Modifier.fillMaxWidth()) {
+                for (index in mine.indices.reversed().take(if (expanded) mine.size else 3)) {
+                    val image = mine[index]
+                    ListItem(
+                        modifier = Modifier.combinedClickable(enabled = !busy,
+                            onClick = { moving = index }, onLongClick = { moving = index }),
+                        headlineContent = { Text("Sample ${index + 1}") },
+                        supportingContent = { Text(if (index in automatic) "Automatic · Gallery" else if (image == null) "Saved without preview" else "Saved") },
+                        leadingContent = {
+                            val shape = Modifier.size(48.dp).clip(MaterialTheme.shapes.medium)
+                            if (image == null) Icon(Icons.Default.Face, null, shape)
+                            else Image(image.asImageBitmap(), "Sample ${index + 1}", shape)
+                        },
+                        trailingContent = {
+                            IconButton(enabled = !busy, onClick = { update(OWNER, null, removeIndex = index) }) {
+                                Icon(Icons.Default.Delete, "Delete sample ${index + 1}")
+                            }
+                        })
+                }
+                if (mine.size > 3) TextButton(onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (expanded) "Show fewer" else "Show all ${mine.size} samples")
                 }
             }
         }
-        Text("Only add people who agree to face recognition.", style = MaterialTheme.typography.bodyMedium)
-        OutlinedTextField(value = name, onValueChange = { name = it.take(40) },
-            modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Person’s name") })
-        OutlinedButton(enabled = !busy && name.isNotBlank() &&
-            !name.trim().equals(OWNER, true) && !name.trim().equals("Unknown", true),
-            onClick = { pending = name.trim(); picker.launch("image/*") }) {
-            Text(if (name.trim() in names) "Add another sample" else "Choose photo to add person")
-        }
-    }
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (message.isNotEmpty()) Text(message, color = MaterialTheme.colorScheme.primary)
+    })
 }
 
 @Composable
-private fun PreferenceRow(title: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+internal fun PreferenceRow(title: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(title, Modifier.weight(1f).padding(end = 12.dp))
         Switch(checked, onChange)

@@ -9,6 +9,10 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.media.ExifInterface
 import android.net.Uri
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.telephony.SubscriptionManager
+import android.telephony.TelephonyManager
 import android.os.Bundle
 import android.os.Looper
 import android.os.SystemClock
@@ -20,6 +24,58 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+internal fun Context.hasFineLocation() =
+    checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+internal fun cleanSsid(raw: String?): String? = raw?.removeSurrounding("\"")
+    ?.takeUnless { it.isBlank() || it.equals("<unknown ssid>", true) }
+
+internal fun networkLabel(wifi: Boolean, mobile: Boolean, vpn: Boolean, ethernet: Boolean,
+                         ssid: String?, carrier: String?): String {
+    val transports = buildList {
+        if (wifi) add(cleanSsid(ssid)?.let { "Wi-Fi · $it" } ?: "Wi-Fi")
+        if (mobile) add(carrier?.trim()?.takeIf { it.isNotEmpty() }?.let { "Mobile · $it" } ?: "Mobile")
+        if (ethernet) add("Ethernet")
+    }
+    if (transports.isEmpty()) return if (vpn) "VPN" else "Other network"
+    return transports.joinToString(" + ") + if (vpn) " (VPN)" else ""
+}
+
+@Suppress("DEPRECATION")
+internal fun Context.currentNetwork(): String {
+    try {
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return "Unavailable"
+        val active = manager.activeNetwork ?: return "No active network"
+        val caps = manager.getNetworkCapabilities(active) ?: return "Unavailable"
+        val wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        val mobile = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        val ssid = if (wifi && hasFineLocation()) runCatching {
+            applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)?.connectionInfo?.ssid
+        }.getOrNull() else null
+        val carrier = if (mobile) runCatching {
+            val subscription = if (android.os.Build.VERSION.SDK_INT >= 30)
+                SubscriptionManager.getActiveDataSubscriptionId()
+            else SubscriptionManager.getDefaultDataSubscriptionId()
+            if (subscription >= 0)
+                getSystemService(TelephonyManager::class.java)?.createForSubscriptionId(subscription)?.networkOperatorName
+            else null
+        }.getOrNull() else null
+        return networkLabel(wifi, mobile, caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET), ssid, carrier)
+    } catch (_: RuntimeException) {
+        return "Unavailable"
+    }
+}
+
+internal fun JSONObject.networkDetail(): String? = when {
+    has("network") -> getString("network")
+    has("ssid") -> when (val legacy = getString("ssid")) {
+        "Unavailable", "Precise location permission required" -> "Unavailable"
+        else -> "Wi-Fi · $legacy"
+    }
+    else -> null
+}
 
 internal fun Context.hasLocationPermission() =
     checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
@@ -64,13 +120,45 @@ internal class UnlockLocation(context: Context) : LocationListener {
 internal fun Context.captureFile(uri: Uri) =
     File(noBackupFilesDir, "unlock-${uri.lastPathSegment?.toLong()}.json")
 
+internal fun attemptMetadata(event: UnlockEvent, history: List<UnlockEvent>): JSONObject {
+    val data = JSONObject().put("attempt", event.time).put("unlocked", event.unlocked)
+    val position = history.indexOf(event)
+    if (position >= 0) {
+        val start = if (event.unlocked) position + 1 else position
+        val failures = history.drop(start).takeWhile { !it.unlocked }
+        data.put("failures", org.json.JSONArray(failures.map { it.time }))
+    }
+    return data
+}
+
+internal fun attemptRows(data: JSONObject, time: java.text.DateFormat): Map<String, String> {
+    val rows = linkedMapOf<String, String>()
+    if (data.has("attempt") && data.has("unlocked")) {
+        val unlocked = data.getBoolean("unlocked")
+        rows["Status"] = if (unlocked) "Unlocked" else "Failed attempt"
+        rows["Attempt time"] = time.format(Date(data.getLong("attempt")))
+        data.optJSONArray("failures")?.let { failures ->
+            rows["Logged failures"] = failures.length().toString()
+            if (failures.length() > 0 && unlocked) {
+                rows["Last failure"] = time.format(Date(failures.getLong(0)))
+            }
+        }
+    } else if (data.has("unlock")) {
+        rows["Status"] = "Unlocked"
+        rows["Attempt time"] = time.format(Date(data.getLong("unlock")))
+    }
+    return rows
+}
+
 internal fun Context.recordCapture(
-    uri: Uri, name: String, unlocked: Long, captured: Long,
-    flash: UnlockFlash, location: UnlockLocation?, faces: FaceResult
+    uri: Uri, name: String, event: UnlockEvent, captured: Long,
+    flash: UnlockFlash, location: UnlockLocation?, faces: FaceResult, network: String?
 ) {
     runCatching {
-        val data = JSONObject().put("name", name).put("unlock", unlocked)
+        val history = runCatching { UnlockHistory.read(this) }.getOrDefault(emptyList())
+        val data = attemptMetadata(event, history).put("name", name)
             .put("faces", faces.summary).put("capture", captured).put("flash", flash.status).put("lux", flash.lux)
+        if (network != null) data.put("network", network)
         if (location != null && hasLocationPermission()) {
             data.put("location", "No recent fix")
             location.fix?.let { fix ->
@@ -99,8 +187,9 @@ internal fun Context.photoDetails(photo: CapturedPhoto): Map<String, String> {
             val data = runCatching { JSONObject(captureFile(uri).readText()) }.getOrNull()
             if (data != null && data.optString("name") == name) {
                 rows["Captured"] = time.format(Date(data.getLong("capture")))
-                rows["Unlocked"] = time.format(Date(data.getLong("unlock")))
+                rows.putAll(attemptRows(data, time))
                 if (data.has("faces")) rows["Face matches"] = data.getString("faces")
+                data.networkDetail()?.let { rows["Network"] = it }
                 rows["Location"] = data.optString("location", "Off")
                 if (data.has("fix")) {
                     rows["Location fix"] = data.optString("provider").uppercase() + " · " +

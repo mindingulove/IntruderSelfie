@@ -28,7 +28,7 @@ internal class FaceMesh(context: Context) : Closeable {
         buffer(model.getOutputTensor(it).numBytes())
     }
 
-    fun landmarks(crop: Bitmap): FloatArray? {
+    fun landmarks(crop: Bitmap, minLogit: Float = 1f): FloatArray? {
         val scaled = Bitmap.createScaledBitmap(crop, 192, 192, true)
         val pixels = IntArray(192 * 192)
         scaled.getPixels(pixels, 0, 192, 0, 0, 192, 192)
@@ -42,7 +42,7 @@ internal class FaceMesh(context: Context) : Closeable {
         outputs.values.forEach { it.rewind() }
         model.runForMultipleInputsOutputs(arrayOf(input), outputs)
         val confidence = outputs.values.single { it.capacity() == 4 }.getFloat(0)
-        if (confidence < 1f) return null
+        if (!confidence.isFinite() || confidence < minLogit) return null
         val mesh = outputs.values.single { it.capacity() == 468 * 3 * 4 }
         return FloatArray(468 * 3) { mesh.getFloat(it * 4) }
     }

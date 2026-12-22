@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Intruder Selfie</string>
+    <string name="unlock_admin_description">Log failed screen lock attempts and request a front camera selfie for each one. Entered credentials are never recorded.</string>
 </resources>

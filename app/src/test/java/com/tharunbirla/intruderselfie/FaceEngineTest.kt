@@ -10,20 +10,34 @@ class FaceEngineTest {
     private val unknown = floatArrayOf(0f, 0f, 0f, 1f)
     private val people = mapOf(OWNER to listOf(me, glasses), "Alex" to listOf(friend))
 
+    @Test fun onlyStrongUnambiguousMatchesCanBecomeSamples() {
+        assertNull(people.sampleScore(floatArrayOf(.64f, 0f, 0f, .768f)))
+        assertNotNull(people.sampleScore(floatArrayOf(.8f, 0f, 0f, .6f)))
+        assertNull(people.sampleScore(floatArrayOf(.72f, 0f, .694f, 0f)))
+        assertNull(emptyMap<String, List<FloatArray>>().sampleScore(me))
+    }
+
     @Test fun ownerSamplesSuppressAlerts() {
         for (sample in listOf(me, glasses)) {
-            assertEquals(FaceResult(OWNER), matchFaces(people, listOf(sample)))
+            assertEquals(FaceResult(OWNER, tag = OWNER), matchFaces(people, listOf(sample)))
         }
     }
 
     @Test fun otherFacesTriggerEvenBesideOwner() {
-        assertEquals(FaceResult("Alex", true), matchFaces(people, listOf(friend)))
-        assertEquals(FaceResult("Me, Unknown", true), matchFaces(people, listOf(me, unknown)))
+        assertEquals(FaceResult("Alex", true, "Alex"), matchFaces(people, listOf(friend)))
+        assertEquals(FaceResult("Me, Unknown", true, OWNER), matchFaces(people, listOf(me, unknown)))
     }
 
     @Test fun noAlertWithoutFaceOrOwnerProfile() {
         assertFalse(matchFaces(people, emptyList()).alert)
         assertFalse(matchFaces(people - OWNER, listOf(unknown)).alert)
+    }
+
+    @Test fun galleryShowsBestMatchOrFallback() {
+        val weak = floatArrayOf(0.5f, 0f, 0f, 0.866f)
+        assertEquals("Alex", matchFaces(people, listOf(weak, friend)).tag)
+        assertEquals(NOT_RECOGNIZED, matchFaces(people, listOf(unknown)).tag)
+        assertEquals(NOT_RECOGNIZED, matchFaces(people, emptyList()).tag)
     }
 
     @Test fun scanRequiresDifferentViews() {

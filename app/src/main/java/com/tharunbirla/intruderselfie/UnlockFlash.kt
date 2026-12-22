@@ -38,51 +38,54 @@ internal class UnlockFlash(private val context: Context) : SensorEventListener {
             else -> "Off"
         }
         val sensor = sensors.getDefaultSensor(Sensor.TYPE_LIGHT) ?: return
-        sensors.registerListener(this, sensor, SensorManager.SENSOR_DELAY_NORMAL, main)
+        sensors.registerListener(this, sensor, SensorManager.SENSOR_DELAY_FASTEST, main)
         main.postDelayed({ finish() }, 5000)
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        lux = event.values.firstOrNull()?.takeIf { it.isFinite() && it >= 0f }
+        if (finished || lux != null) return
+        lux = event.values.firstOrNull()?.takeIf { it.isFinite() && it >= 0f } ?: return
+        sensors.unregisterListener(this)
+        if (enabled) showIfDark()
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
-    fun scheduleDuringWarmup() {
-        main.postDelayed({
-            if (finished) return@postDelayed
-            sensors.unregisterListener(this)
-            if (!enabled || lux == null) return@postDelayed
-            if (!isLowLight(lux)) {
-                status = "Not needed"
-                return@postDelayed
-            }
-            status = "Unavailable"
-            if (!Settings.canDrawOverlays(context) ||
-                !context.getSystemService(PowerManager::class.java).isInteractive ||
-                context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
-            ) return@postDelayed
-
-            val params = LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
-                LayoutParams.TYPE_APPLICATION_OVERLAY,
-                LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_NOT_TOUCHABLE,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                alpha = 0.75f
-                screenBrightness = 1f
-                windowAnimations = 0
-            }
-            val view = View(context).apply { setBackgroundColor(Color.rgb(255, 245, 225)) }
-            try {
-                windows.addView(view, params)
-                overlay = view
-                status = "Used"
-                main.postDelayed({ finish() }, 900)
-            } catch (e: RuntimeException) {
-                Log.w("UnlockFlash", "Screen flash unavailable", e)
-            }
-        }, 650)
+    private fun showIfDark() {
+        if (!isLowLight(lux)) {
+            status = "Not needed"
+            return
+        }
+        status = "Unavailable"
+        if (!Settings.canDrawOverlays(context) ||
+            !context.getSystemService(PowerManager::class.java).isInteractive ||
+            context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
+        ) return
+        val strength = flashStrength(lux)
+        val params = LayoutParams(
+            LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
+            LayoutParams.TYPE_APPLICATION_OVERLAY,
+            LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            // Stay within Android's touch-through opacity limit for overlays.
+            val limit = if (android.os.Build.VERSION.SDK_INT >= 31) {
+                context.getSystemService(android.hardware.input.InputManager::class.java)
+                    .maximumObscuringOpacityForTouch
+            } else 1f
+            alpha = limit * strength
+            screenBrightness = strength
+            windowAnimations = 0
+        }
+        val view = View(context).apply { setBackgroundColor(Color.WHITE) }
+        try {
+            windows.addView(view, params)
+            overlay = view
+            status = "Used · ${(strength * 100).toInt()}%"
+            main.postDelayed({ finish() }, 900)
+        } catch (e: RuntimeException) {
+            Log.w("UnlockFlash", "Screen flash unavailable", e)
+        }
     }
 
     fun finish() {
@@ -99,3 +102,9 @@ internal class UnlockFlash(private val context: Context) : SensorEventListener {
 }
 
 internal fun isLowLight(lux: Float?) = lux != null && lux >= 0f && lux < 10f
+
+// Maximum below 1 lux, taper down to 35% just before the daylight cutoff.
+internal fun flashStrength(lux: Float?): Float {
+    if (!isLowLight(lux)) return 0f
+    return 1f - .65f * ((requireNotNull(lux) - 1f) / 9f).coerceIn(0f, 1f)
+}
