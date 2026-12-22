@@ -199,6 +199,9 @@ internal fun Context.photoDetails(photo: CapturedPhoto): Map<String, String> {
                 rows["Ambient light"] = if (data.has("lux")) "${data.getDouble("lux")} lux" else "Unavailable"
                 rows["Screen flash"] = data.getString("flash")
                 rows["Camera"] = "Front"
+                val timeline = data.optJSONObject("timeline")
+                if (timeline != null) rows.putAll(timelineRows(timeline))
+                else if (ActivityMonitor.pending(uri)) rows["App activity"] = "Available after screen off"
             }
             rows["File"] = name
             rows["Size"] = Formatter.formatFileSize(this, cursor.getLong(1))
@@ -213,5 +216,27 @@ internal fun Context.photoDetails(photo: CapturedPhoto): Map<String, String> {
             if (aperture > 0) rows["Aperture"] = "f/$aperture"
         }
     }.onFailure { Log.w("CaptureDetails", "Some photo details unavailable", it) }
+    return rows
+}
+
+internal fun timelineRows(data: JSONObject): Map<String, String> {
+    val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    val rows = linkedMapOf("App activity" to ("Unlocked · " + time.format(Date(data.getLong("start")))))
+    val visits = data.getJSONArray("visits")
+    for (index in 0 until visits.length()) {
+        val visit = visits.getJSONObject(index)
+        val start = visit.getLong("start")
+        val duration = (visit.getLong("end") - start) / 1000
+        val elapsed = when {
+            duration == 0L -> "<1 s"
+            duration < 60L -> "$duration s"
+            else -> "${duration / 60} min ${duration % 60} s"
+        }
+        val screen = visit.optString("screen").takeUnless { it.isBlank() || it == "MainActivity" }
+        val title = visit.getString("app") + " · " + elapsed
+        rows["${index + 1}  " + time.format(Date(start))] = if (screen == null) title else "$title\n$screen"
+    }
+    if (visits.length() == 0) rows["Apps"] = "No foreground transitions reported"
+    rows[data.getString("stop")] = time.format(Date(data.getLong("end")))
     return rows
 }

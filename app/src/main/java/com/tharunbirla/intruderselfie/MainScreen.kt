@@ -189,6 +189,8 @@ fun MainScreen(viewModel: MainViewModel) {
                         HorizontalDivider()
                         UnlockHistorySetting(appEnabled)
                         HorizontalDivider()
+                        ActivityTimelineSetting()
+                        HorizontalDivider()
                         FlashSetting(viewModel)
                         HorizontalDivider()
                         LocationSetting(viewModel)
@@ -534,7 +536,8 @@ fun PhotoPreviewDialog(
                 picked?.let { FaceNameDialog(it, suggestions, onFaceSaved) { picked = null } }
                 var details by remember(photo.uri) { mutableStateOf(emptyMap<String, String>()) }
                 val revision by FaceEngine.revision.collectAsState()
-                LaunchedEffect(photo.uri, label, revision) {
+                val timelineRevision by ActivityMonitor.revision.collectAsState()
+                LaunchedEffect(photo.uri, label, revision, timelineRevision) {
                     details = withContext(Dispatchers.IO) {
                         val original = context.photoDetails(photo).mapKeys {
                             if (it.key == "Face matches") "At capture" else it.key

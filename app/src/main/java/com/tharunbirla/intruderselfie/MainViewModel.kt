@@ -459,7 +459,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 try {
                     if (context.contentResolver.delete(uri, null, null) > 0) {
                         photos[uri]?.let { deleted.add(it) }
-                        context.captureFile(uri).delete()
+                        ActivityMonitor.delete(context, uri)
                     }
                 } catch (e: Exception) {
                     Log.e("MainViewModel", "Error deleting photo: $uri", e)

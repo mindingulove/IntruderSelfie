@@ -58,6 +58,9 @@ class IntruderDetectionService : Service() {
     private val unlockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_SCREEN_ON || intent.action == Intent.ACTION_SCREEN_OFF) {
+                if (intent.action == Intent.ACTION_SCREEN_OFF) {
+                    ActivityMonitor.finish(context, System.currentTimeMillis(), "Screen off")
+                }
                 wakeLight?.finish()
                 wakeLight = null
                 if (intent.action == Intent.ACTION_SCREEN_ON && prefs.getBoolean(AppConstants.KEY_FLASH, false)) {
@@ -69,6 +72,8 @@ class IntruderDetectionService : Service() {
             if (intent.action == Intent.ACTION_USER_PRESENT) {
                 if (!prefs.getBoolean(AppConstants.KEY_APP_ENABLED, true)) return
                 val event = UnlockEvent(System.currentTimeMillis(), true)
+                ActivityMonitor.unlock(context, event)
+                if (backgroundThread != null) ActivityMonitor.discard(event)
                 UnlockHistory.record(context, event)
                 captureAttempt(event)
             }
@@ -451,6 +456,7 @@ class IntruderDetectionService : Service() {
                 contentValues.put(MediaStore.MediaColumns.IS_PENDING, 0) // Mark as not pending
                 resolver.update(uri, contentValues, null, null)
             }
+            ActivityMonitor.captured(this, event, uri, faces.alert)
             if (faces.alertTitle != null && prefs.getBoolean(AppConstants.KEY_ALERT, true)) {
                 runCatching { notifyOtherFace(faces.alertTitle, event) }
                     .onFailure { Log.w(TAG, "Face alert unavailable", it) }
@@ -460,7 +466,7 @@ class IntruderDetectionService : Service() {
             Log.e(TAG, "Error saving photo: ${e.message}", e)
             if (uri != null) {
                 // If error, delete the pending record
-                captureFile(uri).delete()
+                ActivityMonitor.delete(this, uri)
                 resolver.delete(uri, null, null)
             }
         } finally {
@@ -471,6 +477,7 @@ class IntruderDetectionService : Service() {
     }
 
     private fun stopCameraResources() {
+        if (::trigger.isInitialized) ActivityMonitor.abandonPendingCapture(trigger)
         flash?.finish()
         flash = null
         location?.stop()
@@ -492,6 +499,7 @@ class IntruderDetectionService : Service() {
 
     override fun onDestroy() {
         wakeLight?.finish()
+        ActivityMonitor.finish(this, System.currentTimeMillis(), "Monitoring stopped")
         UnlockHistory.onFailedAttempt = null
         super.onDestroy()
         Log.d(TAG, "Service destroyed.")
