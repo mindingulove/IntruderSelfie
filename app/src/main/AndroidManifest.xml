@@ -6,10 +6,16 @@
         android:name="android.hardware.camera"
         android:required="true" /> <uses-permission android:name="android.permission.CAMERA"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA"/>
 
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
     <!-- READ_EXTERNAL_STORAGE is only needed for API <= 32.
          For our own app's files on API 29+, we don't strictly need it, but useful for broad access on older OS.
          We stop asking for WRITE on API 28 (Android 9) because Scoped Storage (API 29) handles it. -->
@@ -36,7 +42,7 @@
 
         <receiver
             android:name=".BootCompletedReceiver"
-            android:enabled="true"
+            android:enabled="@bool/enable_boot_receiver"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED"/>
@@ -45,7 +51,7 @@
 
         <service
             android:name=".IntruderDetectionService"
-            android:foregroundServiceType="camera"
+            android:foregroundServiceType="camera|location"
             android:exported="false"
             tools:ignore="ForegroundServicePermission" />
     </application>

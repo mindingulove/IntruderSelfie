@@ -15,6 +15,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,6 +35,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _appEnabled = MutableStateFlow(prefs.getBoolean(AppConstants.KEY_APP_ENABLED, true))
     val appEnabled: StateFlow<Boolean> = _appEnabled.asStateFlow()
 
+    private val _locationEnabled = MutableStateFlow(prefs.getBoolean(AppConstants.KEY_LOCATION, false))
+    val locationEnabled = _locationEnabled.asStateFlow()
+
+    fun setLocationEnabled(enabled: Boolean) {
+        _locationEnabled.value = enabled
+        prefs.edit().putBoolean(AppConstants.KEY_LOCATION, enabled).apply()
+        checkServiceState()
+    }
+
+    private val _flashEnabled = MutableStateFlow(prefs.getBoolean(AppConstants.KEY_FLASH, false))
+    val flashEnabled = _flashEnabled.asStateFlow()
+
+    fun setFlashEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(AppConstants.KEY_FLASH, enabled).apply()
+        _flashEnabled.value = enabled
+    }
+
     // StateFlow to track if setup is completed
     private val _isSetupCompleted = MutableStateFlow(prefs.getBoolean("setup_completed", false))
     val isSetupCompleted: StateFlow<Boolean> = _isSetupCompleted.asStateFlow()
@@ -50,31 +68,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _previewPhotoUri = MutableStateFlow<Uri?>(null)
     val previewPhotoUri: StateFlow<Uri?> = _previewPhotoUri.asStateFlow()
 
-    // ContentObserver to listen for changes in MediaStore
-    private val contentObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
-        override fun onChange(selfChange: Boolean, uri: Uri?) {
-            super.onChange(selfChange, uri)
-            // Simplified logic: Reload on ANY change to external content URI.
-            // This ensures we catch the 'IS_PENDING' flip or insertion even if path matching is flaky.
-            // We rely on loadCapturedPhotos to filter by directory anyway.
-            Log.d("MainViewModel", "ContentObserver onChange: $uri")
-            loadCapturedPhotos()
-        }
-    }
+    private val photoChanges = Channel<Unit>(Channel.CONFLATED)
 
     init {
-        // Register the content observer when the ViewModel is created
-        context.contentResolver.registerContentObserver(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            true, // notifyForDescendants
-            contentObserver
-        )
-
-        // Load photos immediately
-        loadCapturedPhotos()
-
-        // Check service state
         checkServiceState()
+    }
+
+    suspend fun observeGallery() {
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean, uri: Uri?) {
+                photoChanges.trySend(Unit)
+            }
+        }
+        context.contentResolver.registerContentObserver(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, observer
+        )
+        try {
+            photoChanges.trySend(Unit)
+            for (change in photoChanges) {
+                loadCapturedPhotos()
+            }
+        } finally {
+            context.contentResolver.unregisterContentObserver(observer)
+        }
     }
 
     fun completeSetup() {
@@ -111,71 +127,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         checkServiceState()
     }
 
-    fun loadCapturedPhotos() {
-        viewModelScope.launch {
-            val photoList = withContext(Dispatchers.IO) {
-                val images = mutableListOf<CapturedPhoto>()
+    private suspend fun loadCapturedPhotos() {
+        val photoList = withContext(Dispatchers.IO) {
+            val images = mutableListOf<CapturedPhoto>()
 
-                val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                } else {
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-                }
-
-                val projection = arrayOf(
-                    MediaStore.Images.Media._ID,
-                    MediaStore.Images.Media.DISPLAY_NAME,
-                    MediaStore.Images.Media.DATE_ADDED,
-                    MediaStore.Images.Media.DATE_TAKEN
-                )
-
-                // For Android 10+, use RELATIVE_PATH
-                val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
-                } else {
-                    "${MediaStore.Images.Media.DATA} LIKE ?"
-                }
-
-                // Important: Ensure trailing slash for RELATIVE_PATH matching to be safe
-                val targetDir = Environment.DIRECTORY_PICTURES + File.separator + "IntruderSelfie"
-                val selectionArgs = arrayOf("$targetDir%")
-
-                val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
-
-                try {
-                    context.contentResolver.query(
-                        collection,
-                        projection,
-                        selection,
-                        selectionArgs,
-                        sortOrder
-                    )?.use { cursor ->
-                        val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-                        val dateAddedColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
-                        val dateTakenColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
-
-                        while (cursor.moveToNext()) {
-                            val id = cursor.getLong(idColumn)
-                            val contentUri = Uri.withAppendedPath(
-                                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                                id.toString()
-                            )
-                            val dateAdded = cursor.getLong(dateAddedColumn) * 1000
-                            val dateTaken = cursor.getLong(dateTakenColumn)
-                            val finalTimestamp = if (dateTaken > 0) dateTaken else dateAdded
-
-                            images.add(CapturedPhoto(uri = contentUri, timestamp = finalTimestamp))
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.e("MainViewModel", "Error loading photos", e)
-                }
-                images
+            val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            } else {
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
             }
-            _capturedPhotos.value = photoList
-            _selectedPhotos.value = _selectedPhotos.value.filter { uri ->
-                photoList.any { it.uri == uri }
-            }.toSet()
+
+            val projection = arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.DATE_ADDED,
+                MediaStore.Images.Media.DATE_TAKEN
+            )
+
+            // For Android 10+, use RELATIVE_PATH
+            val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+            } else {
+                "${MediaStore.Images.Media.DATA} LIKE ?"
+            }
+
+            // Important: Ensure trailing slash for RELATIVE_PATH matching to be safe
+            val targetDir = Environment.DIRECTORY_PICTURES + File.separator + "IntruderSelfie"
+            val selectionArgs = arrayOf("$targetDir%")
+
+            val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+
+            try {
+                context.contentResolver.query(
+                    collection,
+                    projection,
+                    selection,
+                    selectionArgs,
+                    sortOrder
+                )?.use { cursor ->
+                    val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                    val dateAddedColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+                    val dateTakenColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
+
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(idColumn)
+                        val contentUri = Uri.withAppendedPath(
+                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                            id.toString()
+                        )
+                        val dateAdded = cursor.getLong(dateAddedColumn) * 1000
+                        val dateTaken = cursor.getLong(dateTakenColumn)
+                        val finalTimestamp = if (dateTaken > 0) dateTaken else dateAdded
+
+                        images.add(CapturedPhoto(uri = contentUri, timestamp = finalTimestamp))
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("MainViewModel", "Error loading photos", e)
+            }
+            images
+        }
+        _capturedPhotos.value = photoList
+        val selected = _selectedPhotos.value
+        if (selected.isNotEmpty()) {
+            _selectedPhotos.value = photoList.asSequence()
+                .map { it.uri }
+                .filter { it in selected }
+                .toSet()
         }
     }
 
@@ -213,21 +230,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         withContext(Dispatchers.IO) {
             uris.forEach { uri ->
                 try {
-                    context.contentResolver.delete(uri, null, null)
+                    if (context.contentResolver.delete(uri, null, null) > 0) {
+                        context.captureFile(uri).delete()
+                    }
                 } catch (e: Exception) {
                     Log.e("MainViewModel", "Error deleting photo: $uri", e)
                 }
             }
         }
-        loadCapturedPhotos()
+        photoChanges.trySend(Unit)
     }
 
     fun setPreviewPhoto(uri: Uri?) {
         _previewPhotoUri.value = uri
-    }
-
-    override fun onCleared() {
-        super.onCleared()
-        context.contentResolver.unregisterContentObserver(contentObserver)
     }
 }

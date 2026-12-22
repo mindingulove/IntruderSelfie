@@ -1,0 +1,101 @@
+package com.tharunbirla.intruderselfie
+
+import android.app.KeyguardManager
+import android.content.Context
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
+import android.util.Log
+import android.view.View
+import android.view.WindowManager
+import android.view.WindowManager.LayoutParams
+
+// One instance per unlock. Sensor and window operations run on the main thread.
+internal class UnlockFlash(private val context: Context) : SensorEventListener {
+    private val main = Handler(Looper.getMainLooper())
+    private val sensors = context.getSystemService(SensorManager::class.java)
+    private val windows = context.getSystemService(WindowManager::class.java)
+    @Volatile var lux: Float? = null
+        private set
+    @Volatile var status = "Off"
+        private set
+    private var enabled = false
+    private var overlay: View? = null
+    private var finished = false
+
+    fun start(requested: Boolean) {
+        enabled = requested && Settings.canDrawOverlays(context)
+        status = when {
+            enabled -> "No light reading"
+            requested -> "Permission missing"
+            else -> "Off"
+        }
+        val sensor = sensors.getDefaultSensor(Sensor.TYPE_LIGHT) ?: return
+        sensors.registerListener(this, sensor, SensorManager.SENSOR_DELAY_NORMAL, main)
+        main.postDelayed({ finish() }, 5000)
+    }
+
+    override fun onSensorChanged(event: SensorEvent) {
+        lux = event.values.firstOrNull()?.takeIf { it.isFinite() && it >= 0f }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+
+    fun scheduleDuringWarmup() {
+        main.postDelayed({
+            if (finished) return@postDelayed
+            sensors.unregisterListener(this)
+            if (!enabled || lux == null) return@postDelayed
+            if (!isLowLight(lux)) {
+                status = "Not needed"
+                return@postDelayed
+            }
+            status = "Unavailable"
+            if (!Settings.canDrawOverlays(context) ||
+                !context.getSystemService(PowerManager::class.java).isInteractive ||
+                context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
+            ) return@postDelayed
+
+            val params = LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
+                LayoutParams.TYPE_APPLICATION_OVERLAY,
+                LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_NOT_TOUCHABLE,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                alpha = 0.75f
+                screenBrightness = 1f
+                windowAnimations = 0
+            }
+            val view = View(context).apply { setBackgroundColor(Color.rgb(255, 245, 225)) }
+            try {
+                windows.addView(view, params)
+                overlay = view
+                status = "Used"
+                main.postDelayed({ finish() }, 900)
+            } catch (e: RuntimeException) {
+                Log.w("UnlockFlash", "Screen flash unavailable", e)
+            }
+        }, 650)
+    }
+
+    fun finish() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { finish() }
+            return
+        }
+        finished = true
+        main.removeCallbacksAndMessages(null)
+        sensors.unregisterListener(this)
+        overlay?.let { windows.removeViewImmediate(it) }
+        overlay = null
+    }
+}
+
+internal fun isLowLight(lux: Float?) = lux != null && lux >= 0f && lux < 10f

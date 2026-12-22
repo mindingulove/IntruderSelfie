@@ -13,3 +13,8 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# Local secrets and Kotlin build sessions
+.env
+.env.*
+.kotlin/

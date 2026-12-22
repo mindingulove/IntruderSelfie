@@ -23,6 +23,8 @@ android {
         abortOnError = false
     }
 
+    packaging { jniLibs.useLegacyPackaging = true }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -45,6 +47,11 @@ android {
 }
 
 dependencies {
+    implementation("org.tensorflow:tensorflow-lite:2.16.1")
+    implementation("androidx.camera:camera-camera2:1.4.2")
+    implementation("androidx.camera:camera-lifecycle:1.4.2")
+    implementation("androidx.camera:camera-view:1.4.2")
+    implementation("org.opencv:opencv:4.11.0")
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

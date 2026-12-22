@@ -7,6 +7,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import androidx.core.app.ServiceCompat
 import android.graphics.ImageFormat
 import android.hardware.camera2.*
 import android.media.ImageReader
@@ -38,11 +40,18 @@ class IntruderDetectionService : Service() {
 
     private var cameraDevice: CameraDevice? = null
     private var backgroundHandler: Handler? = null
-    private var backgroundThread: HandlerThread? = null
+    @Volatile private var backgroundThread: HandlerThread? = null
     private var imageReader: ImageReader? = null
 
-    // Flag to indicate when we are ready to capture the actual photo
-    private var isReadyToCapture = false
+    private var previewReader: ImageReader? = null
+    private var flash: UnlockFlash? = null
+
+    private val prefs by lazy { getSharedPreferences(AppConstants.PREFS_NAME, MODE_PRIVATE) }
+    private var locationEnabled = false
+    private var location: UnlockLocation? = null
+    private var unlockedAt = 0L
+    private var capturedAt = 0L
+    private val main = Handler(Looper.getMainLooper())
 
     // Dynamic BroadcastReceiver for ACTION_USER_PRESENT
     private val unlockReceiver = object : BroadcastReceiver() {
@@ -50,7 +59,17 @@ class IntruderDetectionService : Service() {
             if (intent.action == Intent.ACTION_USER_PRESENT) {
                 Log.d(TAG, "Device unlocked! Starting camera capture.")
                 // Prevent multiple captures if multiple unlocks happen fast
-                if (cameraDevice == null) { // Only capture if camera is not already open
+                if (backgroundThread == null) {
+                    unlockedAt = System.currentTimeMillis()
+                    flash = UnlockFlash(this@IntruderDetectionService).apply {
+                        start(prefs.getBoolean(AppConstants.KEY_FLASH, false))
+                    }
+                    if (locationEnabled) {
+                        val sample = UnlockLocation(context)
+                        location = sample
+                        sample.start(context)
+                        main.postDelayed({ sample.stop() }, 5000)
+                    }
                     openFrontCamera()
                 } else {
                     Log.d(TAG, "Camera already open, skipping capture.")
@@ -63,7 +82,7 @@ class IntruderDetectionService : Service() {
         super.onCreate()
         Log.d(TAG, "Service created.")
         createNotificationChannel()
-        startForeground(NOTIF_ID, buildNotification()) // required for fg-service
+        updateForeground()
 
         // Register the dynamic receiver
         val filter = IntentFilter(Intent.ACTION_USER_PRESENT)
@@ -73,6 +92,7 @@ class IntruderDetectionService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d(TAG, "Service started or restarted.")
+        updateForeground()
         // The service is now running. It will wait for the unlockReceiver to trigger the camera.
         // If it was started by MainActivity, it's already running.
         // If it was restarted by system (due to START_STICKY), it will re-register the receiver.
@@ -85,24 +105,63 @@ class IntruderDetectionService : Service() {
     /* Foreground notification helpers                    */
     /* -------------------------------------------------- */
     private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Intruder Detection",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            getSystemService(NotificationManager::class.java)
-                .createNotificationChannel(channel)
-        }
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannels(listOf(
+            NotificationChannel(CHANNEL_ID, "Monitoring", NotificationManager.IMPORTANCE_LOW),
+            NotificationChannel("monitor_sound", "Monitoring with sound", NotificationManager.IMPORTANCE_DEFAULT),
+            NotificationChannel("other_face", "Face alerts", NotificationManager.IMPORTANCE_HIGH),
+            NotificationChannel("quiet_face", "Silent face alerts", NotificationManager.IMPORTANCE_LOW)
+        ))
     }
 
-    private fun buildNotification(): Notification =
-        NotificationCompat.Builder(this, CHANNEL_ID)
+    private fun notifyOtherFace() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+        val silent = prefs.getBoolean(AppConstants.KEY_SILENT, true)
+        val open = PendingIntent.getActivity(this, 0,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val notification = NotificationCompat.Builder(this, if (silent) "quiet_face" else "other_face")
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setContentTitle("Possible other face at unlock")
+            .setContentText("Review the latest selfie in your gallery.")
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setSilent(silent)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(102, notification)
+    }
+
+    private fun updateForeground() {
+        locationEnabled = prefs.getBoolean(AppConstants.KEY_LOCATION, false) && hasLocationPermission()
+        val camera = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        if (locationEnabled) {
+            try {
+                ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(),
+                    camera or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+                return
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Location unavailable for this session", e)
+                locationEnabled = false
+            }
+        }
+        location?.stop()
+        location = null
+        ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(), camera)
+    }
+
+    private fun buildNotification(): Notification {
+        val silent = prefs.getBoolean(AppConstants.KEY_SILENT, true)
+        return NotificationCompat.Builder(this, if (silent) CHANNEL_ID else "monitor_sound")
+            .setSilent(silent)
+            .setOnlyAlertOnce(true)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentTitle("Intruder Selfie Running")
-            .setContentText("Monitoring for screen unlocks...")
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentText(if (locationEnabled) "Saving unlock selfies with location" else "Monitoring for screen unlocks...")
             .build()
+    }
 
     /* -------------------------------------------------- */
     /* Camera plumbing                                    */
@@ -153,7 +212,7 @@ class IntruderDetectionService : Service() {
             Log.w(TAG, "Camera disconnected: ${camera.id}")
             camera.close()
             cameraDevice = null
-            // Do NOT stopSelf() here immediately. Service might restart or await next unlock.
+            stopCameraResources()
         }
 
         override fun onError(camera: CameraDevice, error: Int) {
@@ -181,32 +240,30 @@ class IntruderDetectionService : Service() {
             return
         }
 
-        // Increase maxImages to 3 to handle preview buffering
-        imageReader = ImageReader.newInstance(
-            largest.width,
-            largest.height,
-            ImageFormat.JPEG, // Use ImageFormat from android.graphics
-            3
-        ).apply {
-            setOnImageAvailableListener({ reader ->
-                // Check if we are ready to capture
-                if (isReadyToCapture) {
-                    reader.acquireLatestImage()?.use { img ->
-                        val buffer = img.planes[0].buffer
-                        val bytes = ByteArray(buffer.remaining()).also { buffer.get(it) }
-                        savePhoto(bytes)
-                        // Reset flag
-                        isReadyToCapture = false
-                    } ?: Log.e(TAG, "ImageReader acquired null image.")
-                } else {
-                    // Drain preview frames
-                    val img = reader.acquireLatestImage()
-                    img?.close()
-                }
-            }, backgroundHandler)
-        }
+        // Separate warmup frames so an in-flight preview can never replace the lit still.
+        val previewSize = characteristics
+            .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?.getOutputSizes(ImageFormat.YUV_420_888)
+            ?.minByOrNull { kotlin.math.abs(it.width * it.height - 640 * 480) }
+            ?: return stopCameraResources()
+        val preview = ImageReader.newInstance(
+            previewSize.width, previewSize.height, ImageFormat.YUV_420_888, 2
+        )
+        previewReader = preview
+        preview.setOnImageAvailableListener({ it.acquireLatestImage()?.close() }, backgroundHandler)
 
-        val outputs = listOf(imageReader!!.surface)
+        val still = ImageReader.newInstance(largest.width, largest.height, ImageFormat.JPEG, 1)
+        imageReader = still
+        still.setOnImageAvailableListener({ reader ->
+            flash?.finish()
+            val bytes = reader.acquireNextImage()?.use { img ->
+                val buffer = img.planes[0].buffer
+                ByteArray(buffer.remaining()).also { buffer.get(it) }
+            }
+            if (bytes != null) savePhoto(bytes) else stopCameraResources()
+        }, backgroundHandler)
+
+        val outputs = listOf(preview.surface, still.surface)
         try {
             camera.createCaptureSession(
                 outputs,
@@ -216,15 +273,14 @@ class IntruderDetectionService : Service() {
 
                         try {
                             // 1. Preview / Warmup Request to let AE converge
-                            // We use TEMPLATE_PREVIEW but target the ImageReader (JPEG).
-                            // This effectively takes a burst of JPEGs which we discard until ready.
                             val previewRequest = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                                addTarget(imageReader!!.surface)
+                                addTarget(preview.surface)
                                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                             }.build()
 
                             // Start repeating to run AE
                             session.setRepeatingRequest(previewRequest, null, backgroundHandler)
+                            flash?.scheduleDuringWarmup()
 
                             // 2. Schedule the actual capture after delay
                             backgroundHandler?.postDelayed({
@@ -234,17 +290,15 @@ class IntruderDetectionService : Service() {
 
                                     // 3. Create Final Capture Request
                                     val captureRequest = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                                        addTarget(imageReader!!.surface)
+                                        addTarget(still.surface)
                                         // Set orientation
                                         set(CaptureRequest.JPEG_ORIENTATION, getJpegOrientation(characteristics))
                                         // Set AE Mode ON
                                         set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                                     }.build()
 
-                                    // Enable saving
-                                    isReadyToCapture = true
-
                                     // Capture
+                                    capturedAt = System.currentTimeMillis()
                                     session.capture(captureRequest, captureCallback, backgroundHandler)
 
                                 } catch (e: CameraAccessException) {
@@ -279,6 +333,7 @@ class IntruderDetectionService : Service() {
         override fun onCaptureCompleted(session: CameraCaptureSession,
                                         request: CaptureRequest,
                                         result: TotalCaptureResult) {
+            flash?.finish()
             Log.d(TAG, "Capture completed.")
             session.close() // Close the session after capture
             // Resources are closed in savePhoto's finally block
@@ -306,7 +361,7 @@ class IntruderDetectionService : Service() {
         }
         val frontCamera = characteristics.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
         return if (frontCamera) {
-            (sensorOrientation + surfaceRotation + 270) % 360
+            (sensorOrientation + surfaceRotation) % 360
         } else {
             (sensorOrientation - surfaceRotation + 360) % 360
         }
@@ -316,10 +371,11 @@ class IntruderDetectionService : Service() {
     /* Save JPEG to MediaStore                            */
     /* -------------------------------------------------- */
     private fun savePhoto(bytes: ByteArray) {
-        val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(capturedAt))
         val fileName = "IMG_$timeStamp.jpg"
 
         val contentValues = ContentValues().apply {
+            put(MediaStore.Images.Media.DATE_TAKEN, capturedAt)
             put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -344,18 +400,26 @@ class IntruderDetectionService : Service() {
             }
 
             outputStream.write(bytes)
-            Log.d(TAG, "Photo saved via MediaStore: $uri")
+            outputStream.close()
+            outputStream = null
+            val faces = FaceEngine.analyze(applicationContext, bytes)
+            flash?.let { recordCapture(uri, fileName, unlockedAt, capturedAt, it, location, faces) }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 contentValues.clear()
                 contentValues.put(MediaStore.MediaColumns.IS_PENDING, 0) // Mark as not pending
                 resolver.update(uri, contentValues, null, null)
             }
+            if (faces.alert && prefs.getBoolean(AppConstants.KEY_ALERT, true)) {
+                runCatching { notifyOtherFace() }
+                    .onFailure { Log.w(TAG, "Face alert unavailable", it) }
+            }
 
         } catch (e: Exception) {
             Log.e(TAG, "Error saving photo: ${e.message}", e)
             if (uri != null) {
                 // If error, delete the pending record
+                captureFile(uri).delete()
                 resolver.delete(uri, null, null)
             }
         } finally {
@@ -366,14 +430,19 @@ class IntruderDetectionService : Service() {
     }
 
     private fun stopCameraResources() {
+        flash?.finish()
+        flash = null
+        location?.stop()
+        location = null
         cameraDevice?.close()
+        previewReader?.close()
+        previewReader = null
         cameraDevice = null
         imageReader?.close()
         imageReader = null
         backgroundThread?.quitSafely()
-        backgroundThread = null // Set to null to allow re-creation
-        backgroundHandler = null // Set to null
-        isReadyToCapture = false // Reset
+        backgroundHandler = null
+        backgroundThread = null
         Log.d(TAG, "Camera resources closed.")
         // The service does NOT stop itself here after a single capture.
         // It remains running in the foreground, waiting for the next unlock event.

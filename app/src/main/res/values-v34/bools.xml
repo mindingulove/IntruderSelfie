@@ -1,0 +1,4 @@
+<resources>
+    <!-- On Android 14+, start the camera service from the visible activity. -->
+    <bool name="enable_boot_receiver">false</bool>
+</resources>
