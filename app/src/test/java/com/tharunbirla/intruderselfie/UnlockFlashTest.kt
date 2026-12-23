@@ -17,10 +17,10 @@ class UnlockFlashTest {
     }
 
     @Test fun shortWarmupKeepsTimeForLowLightExposure() {
-        assertTrue(selfieWarmupMs(2f, true) == 120L)
-        assertTrue(selfieWarmupMs(null, true) == 120L)
-        assertTrue(selfieWarmupMs(12f, true) == 65L)
-        assertTrue(selfieWarmupMs(2f, false) == 65L)
+        assertTrue(selfieWarmupMs(2f, true) == 45L)
+        assertTrue(selfieWarmupMs(null, true) == 45L)
+        assertTrue(selfieWarmupMs(12f, true) == 0L)
+        assertTrue(selfieWarmupMs(2f, false) == 0L)
     }
 
     @Test fun onlyFlashBelowTenLux() {

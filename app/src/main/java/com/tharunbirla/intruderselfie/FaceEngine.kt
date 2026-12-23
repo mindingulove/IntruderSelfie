@@ -340,6 +340,18 @@ internal object FaceEngine {
             ?.bitmap ?: error("Cannot decode photo")
     }
 
+    // Reuse detection and alignment but skip recognition and graphic classification
+    // while the camera is still open. A stranger with a clear face is a good capture.
+    @Synchronized fun selfieIssue(context: Context, bytes: ByteArray): String? {
+        val checks = mutableListOf<String?>()
+        extract(context, bytes, captureChecks = checks)
+        return when {
+            checks.isEmpty() -> "No face detected"
+            checks.any { it == null } -> null
+            else -> checks.first()
+        }
+    }
+
     @Synchronized fun galleryScan(context: Context, uri: Uri): List<Candidate> {
         val candidates = mutableListOf<Candidate>()
         extract(context, uri, candidates, true)
@@ -357,7 +369,7 @@ internal object FaceEngine {
     }
 
     private fun extract(context: Context, source: Any, candidates: MutableList<Candidate>? = null,
-                        checkQuality: Boolean = false): List<FloatArray> {
+                        checkQuality: Boolean = false, captureChecks: MutableList<String?>? = null): List<FloatArray> {
         check(OpenCVLoader.initLocal())
         val bitmap = decode(context, source)
         val size = Size(bitmap.width.toDouble(), bitmap.height.toDouble())
@@ -382,6 +394,13 @@ internal object FaceEngine {
                     recognize.alignCrop(image, row, aligned)
                 } finally {
                     row.release()
+                }
+                if (captureChecks != null) {
+                    val crop = Bitmap.createBitmap(aligned.cols(), aligned.rows(), Bitmap.Config.ARGB_8888)
+                    Utils.matToBitmap(aligned, crop)
+                    val side = minOf(faces.get(index, 2)[0], faces.get(index, 3)[0]).toFloat()
+                    captureChecks.add(faceIssue(crop, side))
+                    return@List FloatArray(0)
                 }
                 recognize.feature(aligned, features)
                 val vector = FloatArray(features.total().toInt())

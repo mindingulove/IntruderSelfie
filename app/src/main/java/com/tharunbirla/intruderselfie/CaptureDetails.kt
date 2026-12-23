@@ -122,10 +122,11 @@ internal fun Context.captureFile(uri: Uri) =
 
 internal fun attemptMetadata(event: UnlockEvent, history: List<UnlockEvent>): JSONObject {
     val data = JSONObject().put("attempt", event.time).put("unlocked", event.unlocked)
+        .put("outcome", event.status.name)
     val position = history.indexOf(event)
     if (position >= 0) {
         val start = if (event.unlocked) position + 1 else position
-        val failures = history.drop(start).takeWhile { !it.unlocked }
+        val failures = history.drop(start).takeWhile { it.status == UnlockStatus.FAILED }
         data.put("failures", org.json.JSONArray(failures.map { it.time }))
     }
     return data
@@ -135,8 +136,12 @@ internal fun attemptRows(data: JSONObject, time: java.text.DateFormat): Map<Stri
     val rows = linkedMapOf<String, String>()
     if (data.has("attempt") && data.has("unlocked")) {
         val unlocked = data.getBoolean("unlocked")
-        rows["Status"] = if (unlocked) "Unlocked" else "Failed attempt"
-        rows["Attempt time"] = time.format(Date(data.getLong("attempt")))
+        val status = UnlockStatus.entries.firstOrNull { it.name == data.optString("outcome") }
+            ?: if (unlocked) UnlockStatus.UNLOCKED else UnlockStatus.FAILED
+        rows["Status"] = status.label
+        if (data.has("wake")) rows["Screen on"] = time.format(Date(data.getLong("wake")))
+        rows[if (status == UnlockStatus.NOT_UNLOCKED) "Screen off" else "Attempt time"] =
+            time.format(Date(data.getLong("attempt")))
         data.optJSONArray("failures")?.let { failures ->
             rows["Logged failures"] = failures.length().toString()
             if (failures.length() > 0 && unlocked) {
@@ -152,12 +157,14 @@ internal fun attemptRows(data: JSONObject, time: java.text.DateFormat): Map<Stri
 
 internal fun Context.recordCapture(
     uri: Uri, name: String, event: UnlockEvent, captured: Long,
-    flash: UnlockFlash, location: UnlockLocation?, faces: FaceResult, network: String?
+    flash: UnlockFlash, location: UnlockLocation?, faces: FaceResult, network: String?,
+    wake: Long, failures: List<Long>, retry: String?
 ) {
     runCatching {
-        val history = runCatching { UnlockHistory.read(this) }.getOrDefault(emptyList())
-        val data = attemptMetadata(event, history).put("name", name)
+        val data = attemptMetadata(event, emptyList()).put("name", name)
+            .put("wake", wake).put("failures", org.json.JSONArray(failures.asReversed()))
             .put("faces", faces.summary).put("capture", captured).put("flash", flash.status).put("lux", flash.lux)
+        if (retry != null) data.put("retry", retry)
         if (network != null) data.put("network", network)
         if (location != null && hasLocationPermission()) {
             data.put("location", "No recent fix")
@@ -188,6 +195,7 @@ internal fun Context.photoDetails(photo: CapturedPhoto): Map<String, String> {
             if (data != null && data.optString("name") == name) {
                 rows["Captured"] = time.format(Date(data.getLong("capture")))
                 rows.putAll(attemptRows(data, time))
+                if (data.has("retry")) rows["Selfie retry"] = data.getString("retry")
                 if (data.has("faces")) rows["Face matches"] = data.getString("faces")
                 data.networkDetail()?.let { rows["Network"] = it }
                 rows["Location"] = data.optString("location", "Off")

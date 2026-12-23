@@ -1,6 +1,5 @@
 package com.tharunbirla.intruderselfie
 
-import android.app.KeyguardManager
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -28,22 +27,14 @@ internal class UnlockFlash(private val context: Context) : SensorEventListener {
         private set
     private var enabled = false
     private var overlay: View? = null
-    private var finished = false
+    @Volatile private var finished = false
 
-    private var sampledAt = 0L
-    fun recentLux() = lux?.takeIf { android.os.SystemClock.elapsedRealtime() - sampledAt in 0L..1500L }
-
-    fun start(requested: Boolean, initialLux: Float? = null) {
+    fun start(requested: Boolean) {
         enabled = requested && Settings.canDrawOverlays(context)
         status = when {
             enabled -> "No light reading"
             requested -> "Permission missing"
             else -> "Off"
-        }
-        if (initialLux != null) {
-            lux = initialLux
-            if (enabled) showIfDark()
-            return
         }
         val sensor = sensors.getDefaultSensor(Sensor.TYPE_LIGHT) ?: return
         sensors.registerListener(this, sensor, SensorManager.SENSOR_DELAY_FASTEST, main)
@@ -53,7 +44,6 @@ internal class UnlockFlash(private val context: Context) : SensorEventListener {
     override fun onSensorChanged(event: SensorEvent) {
         if (finished || lux != null) return
         lux = event.values.firstOrNull()?.takeIf { it.isFinite() && it >= 0f } ?: return
-        sampledAt = event.timestamp / 1_000_000L
         sensors.unregisterListener(this)
         if (enabled) showIfDark()
     }
@@ -67,8 +57,7 @@ internal class UnlockFlash(private val context: Context) : SensorEventListener {
         }
         status = "Unavailable"
         if (!Settings.canDrawOverlays(context) ||
-            !context.getSystemService(PowerManager::class.java).isInteractive ||
-            context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
+            !context.getSystemService(PowerManager::class.java).isInteractive
         ) return
         val strength = flashStrength(lux)
         val params = LayoutParams(
@@ -91,18 +80,18 @@ internal class UnlockFlash(private val context: Context) : SensorEventListener {
             windows.addView(view, params)
             overlay = view
             status = "Used · ${(strength * 100).toInt()}%"
-            main.postDelayed({ finish() }, 900)
+            main.postDelayed({ finish() }, 500)
         } catch (e: RuntimeException) {
             Log.w("UnlockFlash", "Screen flash unavailable", e)
         }
     }
 
     fun finish() {
+        finished = true
         if (Looper.myLooper() != Looper.getMainLooper()) {
             main.post { finish() }
             return
         }
-        finished = true
         main.removeCallbacksAndMessages(null)
         sensors.unregisterListener(this)
         overlay?.let { windows.removeViewImmediate(it) }
@@ -121,4 +110,4 @@ internal fun flashStrength(lux: Float?): Float {
 
 // Let the exposure settle longer when the screen is illuminating the subject.
 internal fun selfieWarmupMs(lux: Float?, flashEnabled: Boolean): Long =
-    if (flashEnabled && (lux == null || isLowLight(lux))) 120L else 65L
+    if (flashEnabled && (lux == null || isLowLight(lux))) 45L else 0L

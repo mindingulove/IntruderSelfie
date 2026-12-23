@@ -44,6 +44,15 @@ class UnlockHistoryTest {
         } finally { dir.deleteRecursively() }
     }
 
+    @Test fun wakingAndSleepingIsDistinctFromFailedCredentials() {
+        val format = java.text.SimpleDateFormat("ss", java.util.Locale.US)
+        val event = UnlockEvent(3000, UnlockStatus.NOT_UNLOCKED)
+        val rows = attemptRows(attemptMetadata(event, listOf(event)), format)
+        assertEquals("Not unlocked", rows["Status"])
+        assertEquals("03", rows["Screen off"])
+        assertEquals("0", rows["Logged failures"])
+    }
+
     @Test fun photoMetadataUsesItsOwnAttemptAndStopsAtPreviousUnlock() {
         val unlock = UnlockEvent(5000, true)
         val failure = UnlockEvent(4000, false)

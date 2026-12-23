@@ -1,6 +1,6 @@
 # IntruderSelfie
 
-IntruderSelfie requests a timestamped front-camera selfie when the screen unlocks. You can also enable logging and capture for failed screen lock attempts.
+IntruderSelfie requests a front-camera selfie when the lock screen wakes. A notification or accidental wake can also trigger a capture.
 
 ![Screenshot](en-US/images/phoneScreenshots/1.png)
 
@@ -12,8 +12,10 @@ IntruderSelfie requests a timestamped front-camera selfie when the screen unlock
 ## How it works
 1. Install, grant Camera & Notification permissions once.
 2. A persistent monitoring notification appears. You can minimize the app.
-3. Each unlock triggers a photo saved to Pictures/IntruderSelfie.
-4. The app processes photos locally. Other gallery or backup apps may sync the shared Pictures folder.
+3. The app holds one photo until the phone unlocks or the screen turns off, then saves it to Pictures/IntruderSelfie. If Android blocks the camera while locked, the service can retry after unlock.
+4. A missing, blurry, small or poorly lit face triggers up to three retries while the screen stays on. The app keeps the first usable shot or falls back to the original if all retries fail. If the photo is poor, use **Show filtered** to review the retained photo.
+5. Photo details show **Unlocked**, **Failed attempt** (reported failure and no unlock), or **Not unlocked** (screen off without a reported attempt). A successful unlock retains the earlier failure count.
+6. The app processes photos locally. Other gallery or backup apps may sync the shared Pictures folder.
 
 ## Optional capture settings
 Open the gear next to the Gallery title for capture settings. On Faces use the gear beside Myself for notifications and the gear beside Other people for gallery scanning and filtering.
@@ -21,7 +23,7 @@ Open the gear next to the Gallery title for capture settings. On Faces use the g
 * **Low-light screen flash** adjusts brightness below 10 lux, reaching full strength at 1 lux or less. It needs a light sensor and Display over other apps permission.
 * **Save location** requests precise or approximate location during unlock capture. The app accepts GPS or network fixes up to two minutes old. A fresh fix may be unavailable before capture finishes.
 * **Save network** records the active connection at capture time, including the Wi-Fi SSID or mobile carrier when available. Wi-Fi names require precise location permission and system Location enabled.
-* **Log and photograph failed attempts** requires Android Device Admin approval for login monitoring. The running service requests a selfie when Android reports a failure. The camera may be busy or unavailable while locked. The app never records the entered credentials.
+* **Log failed attempts** requires Android Device Admin approval for login monitoring. Failures are recorded in history and associated with the current lock-screen photo. The camera may be busy or unavailable while locked. The app never records the entered credentials.
 * **Intruder activity timeline** is off by default. Enable it in Gallery settings and grant Android Usage Access. After a successful unlock with a detected non-owner, the app reads foreground app transitions for that session when the screen turns off, locks or monitoring ends. Open the selfie in Gallery to see reported app and screen names and estimated durations. Android may omit events or provide only package and activity class names. Usage events cannot establish who used an app or what they read or typed. Deleting the selfie in the app removes the timeline.
 * **Unlock history** keeps the latest 500 events locally, including attempts without photos. Deleting a photo leaves this event history intact.
 * Tap a captured photo and scroll down for the result, attempt time, logged failures, camera settings, light level, flash status, network and location when available.

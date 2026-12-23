@@ -34,7 +34,7 @@ internal fun UnlockHistorySetting(enabled: Boolean) {
     LifecycleResumeEffect(Unit) { refresh(); onPauseOrDispose { } }
     val request = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { refresh() }
     if (supported) {
-        PreferenceRow("Log and photograph failed attempts", active) { turnOn ->
+        PreferenceRow("Log failed attempts", active) { turnOn ->
             runCatching {
                 if (turnOn) {
                     request.launch(Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
@@ -50,7 +50,7 @@ internal fun UnlockHistorySetting(enabled: Boolean) {
                 Toast.makeText(context, "Could not change login monitoring", Toast.LENGTH_SHORT).show()
             }
         }
-        Text(if (enabled) "Requires Device Admin approval. The running service tries to take a selfie for each reported failure. Android may block the camera while locked."
+        Text(if (enabled) "Requires Device Admin approval. Reported failures are attached to the lock-screen selfie. Android may block the camera while locked."
             else "Turn on intruder detection to record events.", style = MaterialTheme.typography.bodySmall)
     } else Text("Failed attempt monitoring is unavailable on this device.")
     OutlinedButton(onClick = { history = true }, modifier = Modifier.fillMaxWidth()) {
@@ -78,8 +78,8 @@ internal fun UnlockHistorySetting(enabled: Boolean) {
                         else -> LazyColumn(Modifier.heightIn(max = 400.dp)) {
                             items(events.orEmpty()) { event ->
                                 ListItem(headlineContent = {
-                                    if (event.unlocked) Text("Unlocked")
-                                    else Text("Failed attempt", color = MaterialTheme.colorScheme.error)
+                                    Text(event.status.label, color = if (event.status == UnlockStatus.FAILED)
+                                        MaterialTheme.colorScheme.error else LocalContentColor.current)
                                 }, supportingContent = { Text(format.format(Date(event.time))) })
                                 HorizontalDivider()
                             }

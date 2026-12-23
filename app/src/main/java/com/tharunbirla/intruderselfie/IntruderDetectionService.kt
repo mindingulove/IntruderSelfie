@@ -27,7 +27,7 @@ import android.Manifest
  * Foreground service that:
  * 1. Shows a sticky notification
  * 2. Dynamically registers a receiver for ACTION_USER_PRESENT.
- * 3. On unlock, opens the front camera, captures one still picture.
+ * 3. Starts the front camera at lock-screen wake and resolves the outcome separately.
  * 4. Saves it to Pictures/IntruderSelfie (using MediaStore for modern Android).
  */
 class IntruderDetectionService : Service() {
@@ -39,64 +39,100 @@ class IntruderDetectionService : Service() {
     }
 
     private var cameraDevice: CameraDevice? = null
-    private var backgroundHandler: Handler? = null
+    @Volatile private var backgroundHandler: Handler? = null
     @Volatile private var backgroundThread: HandlerThread? = null
     private var imageReader: ImageReader? = null
 
     private var previewReader: ImageReader? = null
     private var flash: UnlockFlash? = null
-    private var wakeLight: UnlockFlash? = null
+    private data class Frame(val bytes: ByteArray, val capturedAt: Long, val light: UnlockFlash,
+                             val location: UnlockLocation?, val network: String?,
+                             val retry: String? = null)
+    @Volatile private var screenEpoch = 0L
+    private var captureEpoch = 0L
+    private var selection = SelfieSelection<Frame>()
+    private var wake: LockScreenCapture<Frame>? = null
+    @Volatile private var closingCamera = false
+    @Volatile private var cameraWake: LockScreenCapture<Frame>? = null
+    private val writer = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private var destroyed = false
 
     private val prefs by lazy { getSharedPreferences(AppConstants.PREFS_NAME, MODE_PRIVATE) }
     private var locationEnabled = false
     private var location: UnlockLocation? = null
-    private lateinit var trigger: UnlockEvent
-    private var capturedAt = 0L
     private val main = Handler(Looper.getMainLooper())
 
-    // Dynamic BroadcastReceiver for ACTION_USER_PRESENT
     private val unlockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == Intent.ACTION_SCREEN_ON || intent.action == Intent.ACTION_SCREEN_OFF) {
-                if (intent.action == Intent.ACTION_SCREEN_OFF) {
-                    ActivityMonitor.finish(context, System.currentTimeMillis(), "Screen off")
-                }
-                wakeLight?.finish()
-                wakeLight = null
-                if (intent.action == Intent.ACTION_SCREEN_ON && prefs.getBoolean(AppConstants.KEY_FLASH, false)) {
-                    // Read light while the lock screen is up. No overlay or camera until the event.
-                    wakeLight = UnlockFlash(this@IntruderDetectionService).apply { start(false) }
-                }
+            val now = System.currentTimeMillis()
+            if (intent.action == Intent.ACTION_SCREEN_OFF) {
+                screenEpoch++
+                flash?.finish()
+                wake?.let { resolve(it, now, false) }
+                ActivityMonitor.finish(context, now, "Screen off")
                 return
             }
-            if (intent.action == Intent.ACTION_USER_PRESENT) {
-                if (!prefs.getBoolean(AppConstants.KEY_APP_ENABLED, true)) return
-                val event = UnlockEvent(System.currentTimeMillis(), true)
-                ActivityMonitor.unlock(context, event)
-                if (backgroundThread != null) ActivityMonitor.discard(event)
-                UnlockHistory.record(context, event)
-                captureAttempt(event)
+            if (!prefs.getBoolean(AppConstants.KEY_APP_ENABLED, true)) return
+            when (intent.action) {
+                Intent.ACTION_SCREEN_ON -> {
+                    if (wake == null && getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
+                        val cycle = LockScreenCapture<Frame>(now)
+                        wake = cycle
+                        captureAttempt(cycle)
+                    }
+                }
+                Intent.ACTION_USER_PRESENT -> resolve(wake ?: LockScreenCapture(now), now, true)
             }
         }
     }
 
-    private fun captureAttempt(event: UnlockEvent) {
-        if (backgroundThread != null) return // History still records overlapping attempts.
-        trigger = event
+    private fun failedAttempt(event: UnlockEvent) {
+        val cycle = wake ?: LockScreenCapture<Frame>(event.time).also { wake = it }
+        cycle.failed(event.time)
+        if (cycle.needsFrame()) captureAttempt(cycle)
+    }
+
+    private fun resolve(cycle: LockScreenCapture<Frame>, time: Long, unlocked: Boolean) {
+        wake = null
+        cycle.resolve(time, unlocked)
+        val event = requireNotNull(cycle.outcome)
+        if (unlocked) ActivityMonitor.unlock(this, event)
+        // DeviceAdminReceiver already recorded each actual credential failure.
+        if (event.status != UnlockStatus.FAILED) UnlockHistory.record(this, event)
+        if (cycle.needsFrame()) captureAttempt(cycle)
+        deliver(cycle)
+    }
+
+    private fun deliver(cycle: LockScreenCapture<Frame>) {
+        val (event, frame) = cycle.take() ?: return
+        writer.execute { savePhoto(frame, event, cycle.wakeTime, cycle.failures.toList()) }
+    }
+
+    private fun captureAttempt(cycle: LockScreenCapture<Frame>) {
+        if (destroyed || !cycle.needsFrame()) return
+        if (cameraWake != null) {
+            cycle.outcome?.let { ActivityMonitor.discard(it) }
+            return
+        }
+        cameraWake = cycle
+        closingCamera = false
+        selection = SelfieSelection()
+        captureEpoch = screenEpoch
+        cycle.inFlight = true
+        cycle.triedAfterUnlock = cycle.outcome?.unlocked == true
         try {
-            val recentLux = wakeLight?.recentLux()
-            wakeLight?.finish()
-            wakeLight = null
-            flash = UnlockFlash(this).apply {
-                start(prefs.getBoolean(AppConstants.KEY_FLASH, false), recentLux)
-            }
-            if (locationEnabled) {
+            flash = UnlockFlash(this).apply { start(prefs.getBoolean(AppConstants.KEY_FLASH, false)) }
+            openFrontCamera()
+            val active = backgroundHandler
+            active?.postDelayed({
+                if (active === backgroundHandler) stopCameraResources()
+            }, 3500)
+            if (locationEnabled && backgroundThread != null) {
                 val sample = UnlockLocation(this)
                 location = sample
                 sample.start(this)
                 main.postDelayed({ sample.stop() }, 5000)
             }
-            openFrontCamera()
         } catch (e: Exception) {
             Log.w(TAG, "Camera unavailable for this attempt", e)
             stopCameraResources()
@@ -115,7 +151,7 @@ class IntruderDetectionService : Service() {
             addAction(Intent.ACTION_SCREEN_OFF)
         }
         registerReceiver(unlockReceiver, filter)
-        UnlockHistory.onFailedAttempt = ::captureAttempt
+        UnlockHistory.onFailedAttempt = ::failedAttempt
         Log.d(TAG, "Dynamically registered UnlockBroadcastReceiver.")
     }
 
@@ -157,7 +193,7 @@ class IntruderDetectionService : Service() {
             .setContentTitle("Face alert")
             .setContentText("Review the latest selfie in Gallery.")
             .build()
-        val detail = if (event.unlocked) "Screen unlocked" else "Failed unlock attempt"
+        val detail = event.status.label
         val notification = NotificationCompat.Builder(this, channel)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentTitle(title)
@@ -202,7 +238,7 @@ class IntruderDetectionService : Service() {
             .setOnlyAlertOnce(true)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentTitle("Intruder Selfie Running")
-            .setContentText(if (locationEnabled) "Saving unlock selfies with location" else "Monitoring screen lock events")
+            .setContentText(if (locationEnabled) "Lock-screen selfies with location" else "Capturing selfies when the lock screen wakes")
             .build()
     }
 
@@ -247,13 +283,20 @@ class IntruderDetectionService : Service() {
     private val stateCallback = object : CameraDevice.StateCallback() {
         override fun onOpened(camera: CameraDevice) {
             Log.d(TAG, "Camera opened: ${camera.id}")
+            if (Looper.myLooper() !== backgroundHandler?.looper) return camera.close()
             cameraDevice = camera
-            createImageSession()
+            try {
+                createImageSession()
+            } catch (e: Exception) {
+                Log.w(TAG, "Camera setup unavailable", e)
+                stopCameraResources()
+            }
         }
 
         override fun onDisconnected(camera: CameraDevice) {
             Log.w(TAG, "Camera disconnected: ${camera.id}")
             camera.close()
+            if (Looper.myLooper() !== backgroundHandler?.looper) return
             cameraDevice = null
             stopCameraResources()
         }
@@ -261,6 +304,7 @@ class IntruderDetectionService : Service() {
         override fun onError(camera: CameraDevice, error: Int) {
             Log.e(TAG, "Camera error: $error for camera ${camera.id}")
             camera.close()
+            if (Looper.myLooper() !== backgroundHandler?.looper) return
             cameraDevice = null
             stopCameraResources() // Stop camera resources if there's an error
         }
@@ -297,99 +341,97 @@ class IntruderDetectionService : Service() {
 
         val still = ImageReader.newInstance(largest.width, largest.height, ImageFormat.JPEG, 1)
         imageReader = still
-        val event = trigger
+        val light = flash ?: return stopCameraResources()
+        val handler = backgroundHandler ?: return stopCameraResources()
+        val epoch = captureEpoch
+        val shots = selection
+        val power = getSystemService(PowerManager::class.java)
+        var capturedAt = 0L
         var network: String? = null
-        still.setOnImageAvailableListener({ reader ->
-            flash?.finish()
-            val bytes = reader.acquireNextImage()?.use { img ->
-                val buffer = img.planes[0].buffer
-                ByteArray(buffer.remaining()).also { buffer.get(it) }
+        var session: CameraCaptureSession? = null
+        fun current() = handler === backgroundHandler && cameraWake != null
+        fun canShoot() = current() && epoch == screenEpoch && power.isInteractive
+
+        val callback = object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest,
+                                            result: TotalCaptureResult) {
+                light.finish()
             }
-            if (bytes != null) savePhoto(bytes, event, network) else stopCameraResources()
-        }, backgroundHandler)
 
-        val outputs = listOf(preview.surface, still.surface)
+            override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest,
+                                         failure: CaptureFailure) {
+                if (current()) stopCameraResources()
+            }
+        }
+
+        fun shoot() {
+            if (!current()) return
+            if (!canShoot()) return stopCameraResources()
+            try {
+                val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(still.surface)
+                    set(CaptureRequest.JPEG_ORIENTATION, getJpegOrientation(characteristics))
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                }.build()
+                capturedAt = System.currentTimeMillis()
+                requireNotNull(session).capture(request, callback, handler)
+                network = if (prefs.getBoolean(AppConstants.KEY_NETWORK, false)) currentNetwork() else null
+            } catch (e: Exception) {
+                Log.w(TAG, "Still capture unavailable", e)
+                stopCameraResources()
+            }
+        }
+
+        still.setOnImageAvailableListener({ reader ->
+            if (!current()) return@setOnImageAvailableListener
+            light.finish()
+            val bytes = runCatching {
+                reader.acquireNextImage()?.use { img ->
+                    val buffer = img.planes[0].buffer
+                    ByteArray(buffer.remaining()).also { buffer.get(it) }
+                }
+            }.getOrNull()
+            if (bytes == null) {
+                stopCameraResources()
+                return@setOnImageAvailableListener
+            }
+            val frame = Frame(bytes, capturedAt, light, location, network)
+            val issue = if (!canShoot() && shots.original == null) null else runCatching {
+                FaceEngine.selfieIssue(applicationContext, bytes)
+            }.getOrElse { "Quality check unavailable" }
+            val choice = shots.choose(frame, issue, canShoot() && issue != "Quality check unavailable")
+            if (choice == null) {
+                // Reuse the open session without flashing the screen again.
+                handler.postDelayed({ shoot() }, 140L)
+            } else stopCameraResources(choice)
+        }, handler)
+
         try {
-            camera.createCaptureSession(
-                outputs,
+            camera.createCaptureSession(listOf(preview.surface, still.surface),
                 object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) {
-                        Log.d(TAG, "CameraCaptureSession configured.")
-
+                    override fun onConfigured(configured: CameraCaptureSession) {
+                        if (!current()) return configured.close()
+                        session = configured
                         try {
-                            // 1. Preview / Warmup Request to let AE converge
                             val previewRequest = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                                 addTarget(preview.surface)
                                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                             }.build()
-
-                            // Start repeating to run AE
-                            session.setRepeatingRequest(previewRequest, null, backgroundHandler)
-
-
-                            // 2. Schedule the actual capture after delay
-                            backgroundHandler?.postDelayed({
-                                try {
-                                    // Stop repeating (stop "preview")
-                                    session.stopRepeating()
-
-                                    // 3. Create Final Capture Request
-                                    val captureRequest = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                                        addTarget(still.surface)
-                                        // Set orientation
-                                        set(CaptureRequest.JPEG_ORIENTATION, getJpegOrientation(characteristics))
-                                        // Set AE Mode ON
-                                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                                    }.build()
-
-                                    // Capture
-                                    capturedAt = System.currentTimeMillis()
-                                    session.capture(captureRequest, captureCallback, backgroundHandler)
-                                    network = if (prefs.getBoolean(AppConstants.KEY_NETWORK, false)) currentNetwork() else null
-
-                                } catch (e: CameraAccessException) {
-                                    Log.e(TAG, "Capture error: ${e.message}")
-                                    stopCameraResources()
-                                } catch (e: IllegalStateException) {
-                                    Log.e(TAG, "Session closed before capture: ${e.message}")
-                                    stopCameraResources()
-                                }
-                            }, selfieWarmupMs(flash?.lux, prefs.getBoolean(AppConstants.KEY_FLASH, false)))
-
-                        } catch (e: CameraAccessException) {
-                            Log.e(TAG, "Session access error: ${e.message}")
+                            configured.setRepeatingRequest(previewRequest, null, handler)
+                            val wait = selfieWarmupMs(light.lux, prefs.getBoolean(AppConstants.KEY_FLASH, false))
+                            if (wait == 0L) shoot() else handler.postDelayed({ shoot() }, wait)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Preview unavailable", e)
                             stopCameraResources()
                         }
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        Log.e(TAG, "CameraCaptureSession failed!")
-                        stopCameraResources()
+                        if (current()) stopCameraResources()
                     }
-                },
-                backgroundHandler
-            )
-        } catch (e: CameraAccessException) {
-            Log.e(TAG, "Camera session error: ${e.message}", e)
-            stopCameraResources()
-        }
-    }
-
-    private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
-        override fun onCaptureCompleted(session: CameraCaptureSession,
-                                        request: CaptureRequest,
-                                        result: TotalCaptureResult) {
-            flash?.finish()
-            Log.d(TAG, "Capture completed.")
-            session.close() // Close the session after capture
-            // Resources are closed in savePhoto's finally block
-        }
-
-        override fun onCaptureFailed(session: CameraCaptureSession,
-                                     request: CaptureRequest,
-                                     failure: CaptureFailure) {
-            Log.e(TAG, "Capture failed: ${failure.reason}")
-            session.close()
+                }, handler)
+        } catch (e: Exception) {
+            Log.w(TAG, "Camera session unavailable", e)
             stopCameraResources()
         }
     }
@@ -416,7 +458,8 @@ class IntruderDetectionService : Service() {
     /* -------------------------------------------------- */
     /* Save JPEG to MediaStore                            */
     /* -------------------------------------------------- */
-    private fun savePhoto(bytes: ByteArray, event: UnlockEvent, network: String?) {
+    private fun savePhoto(frame: Frame, event: UnlockEvent, wakeTime: Long, failures: List<Long>) {
+        val (bytes, capturedAt, light, fix, network) = frame
         val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(capturedAt))
         val fileName = "IMG_$timeStamp.jpg"
 
@@ -449,7 +492,7 @@ class IntruderDetectionService : Service() {
             outputStream.close()
             outputStream = null
             val faces = FaceEngine.analyze(applicationContext, bytes)
-            flash?.let { recordCapture(uri, fileName, event, capturedAt, it, location, faces, network) }
+            recordCapture(uri, fileName, event, capturedAt, light, fix, faces, network, wakeTime, failures, frame.retry)
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 contentValues.clear()
@@ -471,13 +514,21 @@ class IntruderDetectionService : Service() {
             }
         } finally {
             outputStream?.close()
-            // Important: Close camera and quit thread only after saving is fully done
-            stopCameraResources() // Only close camera resources
+            ActivityMonitor.abandonPendingCapture(event)
         }
     }
 
-    private fun stopCameraResources() {
-        if (::trigger.isInitialized) ActivityMonitor.abandonPendingCapture(trigger)
+    @Synchronized private fun stopCameraResources(frame: Frame? = null) {
+        val cycle = cameraWake ?: return
+        if (closingCamera) return
+        closingCamera = true
+        val original = selection.original
+        val chosen = if (original == null) frame else {
+            val keep = frame ?: original
+            val which = if (keep === original) 1 else selection.count
+            keep.copy(retry = "Kept shot $which of ${selection.count} · ${selection.reason}")
+        }
+        selection = SelfieSelection()
         flash?.finish()
         flash = null
         location?.stop()
@@ -491,14 +542,29 @@ class IntruderDetectionService : Service() {
         backgroundThread?.quitSafely()
         backgroundHandler = null
         backgroundThread = null
-        Log.d(TAG, "Camera resources closed.")
-        // The service does NOT stop itself here after a single capture.
-        // It remains running in the foreground, waiting for the next unlock event.
+        main.post {
+            if (destroyed || cameraWake !== cycle) return@post
+            cameraWake = null
+            cycle.inFlight = false
+            if (chosen != null) {
+                cycle.accept(chosen)
+                deliver(cycle)
+            } else if (cycle.outcome?.unlocked == true && !cycle.triedAfterUnlock && wake == null &&
+                captureEpoch == screenEpoch &&
+                getSystemService(PowerManager::class.java).isInteractive) {
+                captureAttempt(cycle)
+            } else {
+                cycle.outcome?.let { ActivityMonitor.abandonPendingCapture(it) }
+            }
+            wake?.takeIf { it !== cycle && it.needsFrame() }?.let { captureAttempt(it) }
+        }
     }
 
 
     override fun onDestroy() {
-        wakeLight?.finish()
+        destroyed = true
+        wake = null
+        writer.shutdown()
         ActivityMonitor.finish(this, System.currentTimeMillis(), "Monitoring stopped")
         UnlockHistory.onFailedAttempt = null
         super.onDestroy()

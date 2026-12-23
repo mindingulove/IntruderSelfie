@@ -24,7 +24,6 @@ class UnlockAdminReceiver : DeviceAdminReceiver() {
     }
 }
 
-internal data class UnlockEvent(val time: Long, val unlocked: Boolean)
 
 // A bounded log separate from photos, so unavailable cameras and filtered images never hide events.
 internal class EventStore(directory: File) {
@@ -37,6 +36,7 @@ internal class EventStore(directory: File) {
                 val time = line.substringBefore(' ').toLongOrNull() ?: return@mapNotNull null
                 when (line.substringAfter(' ')) {
                     "ok" -> UnlockEvent(time, true)
+                    "locked" -> UnlockEvent(time, UnlockStatus.NOT_UNLOCKED)
                     "failed" -> UnlockEvent(time, false)
                     else -> null
                 }
@@ -51,7 +51,11 @@ internal class EventStore(directory: File) {
             val writer = stream.bufferedWriter()
             for (entry in events) {
                 writer.write(entry.time.toString())
-                writer.write(if (entry.unlocked) " ok\n" else " failed\n")
+                writer.write(when (entry.status) {
+                    UnlockStatus.UNLOCKED -> " ok\n"
+                    UnlockStatus.FAILED -> " failed\n"
+                    UnlockStatus.NOT_UNLOCKED -> " locked\n"
+                })
             }
             writer.flush()
             file.finishWrite(stream)
