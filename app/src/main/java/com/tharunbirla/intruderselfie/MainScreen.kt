@@ -301,7 +301,7 @@ fun MainScreen(viewModel: MainViewModel) {
                     ) {
                         Text(
                             text = when {
-                                capturedPhotos.any { it.markKey !in automaticTags } -> "Checking photos…"
+                                capturedPhotos.any { it.markKey !in automaticTags } -> "Loading photo labels…"
                                 person == null && filter == "Ungrouped" -> "No ungrouped photos."
                                 else -> "No photos here yet."
                             },
@@ -323,7 +323,7 @@ fun MainScreen(viewModel: MainViewModel) {
                 items(photos, key = { it.uri.toString() }) { photo ->
                     val isSelected = selectedPhotos.contains(photo.uri)
                     val label = labels[photo.markKey]
-                    val automatic = automaticTags[photo.markKey] ?: "Checking…"
+                    val automatic = automaticTags[photo.markKey] ?: "Loading label…"
                     PhotoItem(
                         photo = photo,
                         label = label ?: automatic,
@@ -542,7 +542,12 @@ fun PhotoPreviewDialog(
                         val original = context.photoDetails(photo).mapKeys {
                             if (it.key == "Face matches") "At capture" else it.key
                         }
-                        mapOf("Current match" to FaceEngine.analyze(context, photo.uri).summary) + original
+                        val current = runCatching {
+                            val profiles = FaceEngine.profiles(context)
+                            if (profiles.isEmpty()) "Off" else
+                                matchFaces(profiles, PhotoRecognition.faces(context, photo.uri).map { it.vector }).summary
+                        }.getOrDefault("Analysis unavailable")
+                        mapOf("Current match" to current) + original
                     }
                 }
                 BoxWithConstraints(Modifier.fillMaxSize().padding(padding)) {

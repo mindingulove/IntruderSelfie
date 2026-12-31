@@ -290,24 +290,17 @@ internal object FaceEngine {
         write(context, data)
     }
 
-    @Synchronized fun matchPhoto(context: Context, uri: Uri, profiles: Profiles): Pair<String, String?> {
-        val bitmap = decode(context, uri)
-        val faces = mutableListOf<Candidate>()
-        extract(context, bitmap, faces, true)
-        val vectors = faces.filter { it.issue == null }.map { it.vector }
-        val issue = if (faces.isEmpty()) {
-            "No face detected"
-        } else if (faces.all { it.issue != null }) faces.first().issue else null
-        return matchFaces(profiles, vectors).tag to issue
+    fun matchCapture(context: Context, profiles: Profiles, vectors: List<FloatArray>): FaceResult {
+        if (profiles.isEmpty()) return FaceResult("Off")
+        // Only confirmed samples can suppress security alerts.
+        return matchFaces(profiles, vectors).copy(
+            alertTitle = matchFaces(profiles(context, confirmedOnly = true), vectors).alertTitle)
     }
 
     @Synchronized fun analyze(context: Context, source: Any): FaceResult = runCatching {
         val profiles = profiles(context)
         if (profiles.isEmpty()) return FaceResult("Off")
-        val vectors = extract(context, source)
-        // Automatic samples may improve the gallery but cannot suppress security alerts.
-        val result = matchFaces(profiles, vectors)
-        result.copy(alertTitle = matchFaces(profiles(context, confirmedOnly = true), vectors).alertTitle)
+        matchCapture(context, profiles, extract(context, source))
     }.getOrElse {
         Log.w("FaceEngine", "Could not analyze photo", it)
         FaceResult("Analysis unavailable")

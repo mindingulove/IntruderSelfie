@@ -22,7 +22,7 @@ internal data class DetectedFace(val candidate: Candidate, val name: String?)
 
 internal fun detectedFaces(context: Context, uri: Uri): List<DetectedFace> {
     val profiles = FaceEngine.profiles(context)
-    return FaceEngine.scan(context, uri).map { DetectedFace(it, profiles.match(it.vector)) }
+    return PhotoRecognition.faces(context, uri).map { DetectedFace(it, profiles.match(it.vector)) }
 }
 
 internal fun coverFace(faces: List<DetectedFace>, name: String): Candidate? {

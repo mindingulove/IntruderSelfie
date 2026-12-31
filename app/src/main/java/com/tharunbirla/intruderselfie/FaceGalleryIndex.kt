@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -30,6 +31,15 @@ internal val galleryPermissions get() = when {
 internal fun Context.galleryAllowed() = galleryPermissions.any {
     checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
 }
+
+internal val stampColumns = buildList {
+    add(MediaStore.Images.Media.DATE_MODIFIED)
+    add(MediaStore.Images.Media.SIZE)
+    if (Build.VERSION.SDK_INT >= 30) add(MediaStore.MediaColumns.GENERATION_MODIFIED)
+}
+
+internal fun Cursor.photoStamp(offset: Int) =
+    stampColumns.indices.joinToString("-") { getString(offset + it).orEmpty() }
 
 // A group cover can belong to a different photo. Always fetch the selected member.
 internal fun indexedFace(directory: File, groupId: Long, photoId: Long): Candidate? {
@@ -74,18 +84,28 @@ internal class FaceGalleryStore(directory: File) : AutoCloseable {
                 (SELECT MIN(id) FROM faces GROUP BY person,photo) AND person > 0""")
             db.version = 3
         }
+        if (db.version < 4) transaction {
+            // Legacy tag-only records have a prediction but no saved face vectors.
+            db.execSQL("ALTER TABLE photos ADD COLUMN scanned INTEGER NOT NULL DEFAULT 1")
+            db.version = 4
+        }
+        db.execSQL("""CREATE TABLE IF NOT EXISTS predictions(photo INTEGER PRIMARY KEY REFERENCES photos(id)
+            ON DELETE CASCADE, version INTEGER NOT NULL, tag TEXT NOT NULL, issue TEXT)""")
     }
 
     fun pending(media: Map<Long, String>): Map<Long, String> {
         val remaining = media.toMutableMap()
         val expired = mutableListOf<Long>()
-        db.rawQuery("SELECT id, stamp FROM photos", null).use {
+        db.rawQuery("SELECT id, stamp, scanned=0 OR EXISTS(SELECT 1 FROM faces WHERE photo=photos.id AND person IS NULL) FROM photos", null).use {
             while (it.moveToNext()) {
                 val id = it.getLong(0)
-                if (media[id] == it.getString(1)) remaining.remove(id) else expired.add(id)
+                if (media[id] != it.getString(1)) expired.add(id)
+                else if (it.getInt(2) == 0) remaining.remove(id)
             }
         }
-        transaction { expired.forEach { db.delete("photos", "id=?", arrayOf(it.toString())) } }
+        if (expired.isNotEmpty()) transaction {
+            expired.forEach { db.delete("photos", "id=?", arrayOf(it.toString())) }
+        }
         return remaining
     }
 
@@ -120,7 +140,7 @@ internal class FaceGalleryStore(directory: File) : AutoCloseable {
 
     fun filteredPhotos(): MutableMap<Long, String> {
         val issues = mutableMapOf<Long, String>()
-        db.rawQuery("SELECT id FROM photos WHERE NOT EXISTS (SELECT 1 FROM faces WHERE photo=photos.id)", null).use {
+        db.rawQuery("SELECT id FROM photos WHERE scanned=1 AND NOT EXISTS (SELECT 1 FROM faces WHERE photo=photos.id)", null).use {
             while (it.moveToNext()) issues[it.getLong(0)] = "No face detected"
         }
         db.rawQuery("""SELECT photo, MIN(issue) FROM faces GROUP BY photo
@@ -142,7 +162,7 @@ internal class FaceGalleryStore(directory: File) : AutoCloseable {
         }
         val names = mutableMapOf<Long, String>()
         val conflicts = mutableSetOf<Long>()
-        db.rawQuery("SELECT person, vector FROM faces", null).use {
+        db.rawQuery("SELECT person, vector FROM faces WHERE person IS NOT NULL", null).use {
             while (it.moveToNext()) {
                 val name = samples[ByteBuffer.wrap(it.getBlob(1))] ?: continue
                 val id = it.getLong(0)
@@ -152,18 +172,24 @@ internal class FaceGalleryStore(directory: File) : AutoCloseable {
         return names - conflicts
     }
 
-    fun collectHighMatches(learning: GalleryLearning) {
-        db.rawQuery("""SELECT photo,vector,image FROM faces
-            WHERE issue='' AND person>0 AND photo IN
+    fun collectHighMatches(learning: GalleryLearning, captureIds: Set<Long>? = null) {
+        if (captureIds != null && captureIds.isEmpty()) return
+        val groupFilter = if (captureIds == null) "AND person>0" else ""
+        db.rawQuery("""SELECT id,photo,vector FROM faces
+            WHERE issue='' $groupFilter AND photo IN
             (SELECT photo FROM faces GROUP BY photo HAVING COUNT(*)=1)
             ORDER BY photo DESC""", null).use { row ->
             while (row.moveToNext()) {
-                val values = ByteBuffer.wrap(row.getBlob(1)).asFloatBuffer()
-                val vector = FloatArray(values.remaining())
-                values.get(vector)
-                learning.consider(row.getLong(0), vector) {
-                    val bytes = row.getBlob(2)
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { Candidate(vector, it) }
+                val photo = row.getLong(1)
+                if (captureIds != null && photo !in captureIds) continue
+                val values = ByteBuffer.wrap(row.getBlob(2)).asFloatBuffer()
+                val vector = FloatArray(values.remaining()).also { values.get(it) }
+                learning.consider(photo, vector) {
+                    db.rawQuery("SELECT image FROM faces WHERE id=?", arrayOf(row.getString(0))).use { image ->
+                        if (!image.moveToFirst()) return@use null
+                        val bytes = image.getBlob(0)
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { Candidate(vector, it) }
+                    }
                 }
             }
         }
@@ -173,7 +199,7 @@ internal class FaceGalleryStore(directory: File) : AutoCloseable {
         val result = linkedMapOf<Long, Candidate>()
         val members = mutableMapOf<Long, MutableSet<Long>>()
         val poor = mutableMapOf<Long, MutableSet<Long>>()
-        db.rawQuery("SELECT person,photo,MIN(COALESCE(issue,'')) FROM faces GROUP BY person,photo", null).use {
+        db.rawQuery("SELECT person,photo,MIN(COALESCE(issue,'')) FROM faces WHERE person IS NOT NULL GROUP BY person,photo", null).use {
             while (it.moveToNext()) {
                 val person = it.getLong(0)
                 val photo = it.getLong(1)
@@ -183,7 +209,7 @@ internal class FaceGalleryStore(directory: File) : AutoCloseable {
         }
         db.rawQuery("""SELECT f.person,f.vector,f.image,f.issue FROM faces f JOIN
             (SELECT COALESCE(MIN(CASE WHEN issue='' THEN id END),MIN(id)) first_id
-             FROM faces GROUP BY person) g ON f.id=g.first_id ORDER BY f.id""", null).use {
+             FROM faces WHERE person IS NOT NULL GROUP BY person) g ON f.id=g.first_id ORDER BY f.id""", null).use {
             while (it.moveToNext()) {
                 val values = ByteBuffer.wrap(it.getBlob(1)).asFloatBuffer()
                 val vector = FloatArray(values.remaining())
@@ -208,23 +234,82 @@ internal class FaceGalleryStore(directory: File) : AutoCloseable {
         }
     }
 
-    fun save(id: Long, stamp: String, faces: List<Candidate>, groups: MutableMap<Long, Candidate>) {
+    fun savedFaces(id: Long, stamp: String): List<Candidate>? {
+        val scanned = db.rawQuery("SELECT scanned FROM photos WHERE id=? AND stamp=?",
+            arrayOf(id.toString(), stamp)).use { it.moveToFirst() && it.getInt(0) == 1 }
+        if (!scanned) return null
+        return db.rawQuery("SELECT vector,image,issue FROM faces WHERE photo=? ORDER BY id",
+            arrayOf(id.toString())).use { rows ->
+            buildList {
+                while (rows.moveToNext()) {
+                    val buffer = ByteBuffer.wrap(rows.getBlob(0)).asFloatBuffer()
+                    val vector = FloatArray(buffer.remaining()).also { buffer.get(it) }
+                    val image = rows.getBlob(1)
+                    add(Candidate(vector, requireNotNull(BitmapFactory.decodeByteArray(image, 0, image.size)),
+                        issue = rows.getString(2)?.ifEmpty { null }))
+                }
+            }
+        }
+    }
+
+    fun stage(id: Long, stamp: String, faces: List<Candidate>) = transaction {
+        db.execSQL("INSERT OR REPLACE INTO photos(id,stamp) VALUES(?,?)", arrayOf(id, stamp))
+        for (face in faces) {
+            val vector = ByteBuffer.allocate(face.vector.size * 4)
+            vector.asFloatBuffer().put(face.vector)
+            val image = ByteArrayOutputStream()
+            check(face.image.compress(Bitmap.CompressFormat.JPEG, 85, image))
+            db.execSQL("INSERT INTO faces(photo,vector,image,issue) VALUES(?,?,?,?)",
+                arrayOf(id, vector.array(), image.toByteArray(), face.issue.orEmpty()))
+        }
+    }
+
+    fun importTags(photos: List<CapturedPhoto>, tags: Map<String, String>, issues: Map<String, String>, version: Long) =
         transaction {
-            db.execSQL("INSERT INTO photos VALUES(?,?)", arrayOf(id, stamp))
-            for (face in faces) {
+            for (photo in photos) {
+                val tag = tags[photo.markKey] ?: continue
+                val id = ContentUris.parseId(photo.uri)
+                db.execSQL("INSERT OR IGNORE INTO photos(id,stamp,scanned) VALUES(?,?,0)", arrayOf(id, photo.stamp))
+                db.execSQL("""INSERT OR IGNORE INTO predictions(photo,version,tag,issue)
+                    SELECT id,?,?,? FROM photos WHERE id=? AND stamp=?""",
+                    arrayOf(version, tag, issues[photo.markKey], id, photo.stamp))
+            }
+        }
+
+    fun predictions(version: Long): Map<Pair<Long, String>, Pair<String, String?>> =
+        db.rawQuery("""SELECT photo,stamp,tag,issue FROM predictions JOIN photos ON id=photo
+            WHERE version=?""", arrayOf(version.toString())).use { rows ->
+            buildMap {
+                while (rows.moveToNext()) {
+                    put(rows.getLong(0) to rows.getString(1), rows.getString(2) to rows.getString(3))
+                }
+            }
+        }
+
+    fun predict(id: Long, version: Long, profiles: Profiles, faces: List<Candidate>): Pair<String, String?> {
+        val good = faces.filter { it.issue == null }
+        val tag = matchFaces(profiles, good.map { it.vector }).tag
+        val issue = if (faces.isEmpty()) "No face detected" else if (good.isEmpty()) faces.first().issue else null
+        db.execSQL("INSERT OR REPLACE INTO predictions(photo,version,tag,issue) VALUES(?,?,?,?)",
+            arrayOf(id, version, tag, issue))
+        return tag to issue
+    }
+
+    fun save(id: Long, stamp: String, faces: List<Candidate>, groups: MutableMap<Long, Candidate>) {
+        stage(id, stamp, faces)
+        group(id, faces, groups)
+    }
+
+    fun group(id: Long, faces: List<Candidate>, groups: MutableMap<Long, Candidate>) {
+        val rows = db.rawQuery("SELECT id FROM faces WHERE photo=? AND person IS NULL ORDER BY id",
+            arrayOf(id.toString())).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getLong(0)) } }
+        if (rows.isEmpty()) return
+        check(rows.size == faces.size)
+        transaction {
+            for ((index, face) in faces.withIndex()) {
+                val row = rows[index]
                 val match = groups.entries.asSequence().filter { it.key > 0 && id !in it.value.photoIds }.maxByOrNull { similarity(it.value.vector, face.vector) }
                     ?.takeIf { similarity(it.value.vector, face.vector) >= 0.45 }
-                val vector = ByteBuffer.allocate(face.vector.size * 4)
-                vector.asFloatBuffer().put(face.vector)
-                val image = ByteArrayOutputStream()
-                check(face.image.compress(Bitmap.CompressFormat.JPEG, 85, image))
-                val row = db.compileStatement("INSERT INTO faces(photo,vector,image,issue) VALUES(?,?,?,?)").use {
-                    it.bindLong(1, id)
-                    it.bindBlob(2, vector.array())
-                    it.bindBlob(3, image.toByteArray())
-                    it.bindString(4, face.issue.orEmpty())
-                    it.executeInsert()
-                }
                 val key = match?.key ?: row
                 db.execSQL("UPDATE faces SET person=? WHERE id=?", arrayOf(key, row))
                 val previous = match?.value
@@ -250,6 +335,12 @@ internal class FaceGalleryStore(directory: File) : AutoCloseable {
         }
     }
 
+    fun clearGroups() = transaction {
+        // Capture predictions and their crops remain available when library scanning is paused.
+        db.execSQL("DELETE FROM photos WHERE id NOT IN (SELECT photo FROM predictions)")
+        db.execSQL("UPDATE faces SET person=NULL")
+    }
+
     fun clear() { db.delete("photos", null, null) }
     override fun close() = db.close()
 }
@@ -259,7 +350,7 @@ internal class FaceGalleryIndex(private val context: Context) {
     private val corrections = MutableStateFlow(0L)
 
     suspend fun detach(groupId: Long, ids: Set<Long>) = withContext(Dispatchers.IO) {
-        FaceGalleryStore(context.noBackupFilesDir).use { it.detach(groupId, ids) }
+        PhotoRecognition.store(context).detach(groupId, ids)
         corrections.value++
     }
 
@@ -299,34 +390,43 @@ internal class FaceGalleryIndex(private val context: Context) {
     }
 
     suspend fun observe() = withContext(Dispatchers.IO) {
-        FaceGalleryStore(context.noBackupFilesDir).use { store ->
-            combine(pausedState, corrections, FaceEngine.revision) { paused, _, revision -> paused to revision }
-                .collectLatest { (paused, revision) ->
+        val store = PhotoRecognition.store(context)
+        combine(pausedState, corrections, FaceEngine.revision) { paused, _, revision -> paused to revision }
+            .collectLatest { (paused, revision) ->
                 var previous: Map<Long, String>? = null
                 refresh()
                 updates@ for (change in changes) {
                     try {
                         if (prefs.getBoolean("clearGallery", false) || !allowed.value) {
-                            store.clear()
                             previous = null
                             library.value = emptyList()
                             results.value = emptyList()
                             enrolled.value = emptyMap()
                             loaded.value = true
                             filtered.value = emptyMap()
-                            prefs.edit().remove("clearGallery").apply()
                             status.value = ""
+                            synchronized(PhotoRecognition) {
+                                if (prefs.getBoolean("clearGallery", false)) {
+                                    store.clearGroups()
+                                    prefs.edit().remove("clearGallery").apply()
+                                } else if (Build.VERSION.SDK_INT >= 29) {
+                                    // MediaStore still exposes app-owned captures without library access.
+                                    store.pending(photos())
+                                } else store.clear()
+                            }
                             continue
                         }
-                        val media = photos()
+                        val (media, pending) = synchronized(PhotoRecognition) {
+                            val media = photos()
+                            media to if (media == previous) emptyMap() else store.pending(media)
+                        }
                         library.value = media.keys.toList()
                         if (media == previous) {
                             status.value = if (paused) "Automatic scan paused"
-                                else "${media.size} photos checked · ${results.value.size} groups"
+                                else "${media.size} saved photos · ${results.value.size} groups"
                             continue
                         }
                         previous = null
-                        val pending = store.pending(media)
                         // Publish cached groups before the one-time quality pass. Pending crops
                         // previously passed the old filter and keep their memberships until checked.
                         val profiles = FaceEngine.profiles(context, confirmedOnly = true)
@@ -349,6 +449,7 @@ internal class FaceGalleryIndex(private val context: Context) {
                         val issues = filtered.value.toMutableMap()
                         val known = results.value.associateByTo(linkedMapOf()) { it.groupId }
                         if (paused) {
+                            previous = media
                             status.value = "Automatic scan paused"
                             continue
                         }
@@ -360,12 +461,17 @@ internal class FaceGalleryIndex(private val context: Context) {
                                 refresh()
                                 continue@updates
                             }
-                            status.value = "Checking ${index + 1} of ${pending.size} new or changed photos"
+                            status.value = "Updating gallery · ${index + 1} of ${pending.size}"
                             val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-                            val faces = try { FaceEngine.galleryScan(context, uri) }
-                                catch (e: Exception) { skipped++; continue }
+                            val faces = try {
+                                synchronized(PhotoRecognition) {
+                                    PhotoRecognition.faces(context, uri, stamp).also { store.group(id, it, known) }
+                                }
+                            } catch (e: Exception) {
+                                skipped++
+                                continue
+                            }
                             currentCoroutineContext().ensureActive()
-                            store.save(id, stamp, faces, known)
                             if (faces.isEmpty()) {
                                 issues[id] = "No face detected"
                             } else if (faces.all { it.issue != null }) {
@@ -384,7 +490,7 @@ internal class FaceGalleryIndex(private val context: Context) {
                         currentCoroutineContext().ensureActive()
                         FaceEngine.replaceAutomatic(context, revision, learning.samples)
                         if (skipped == 0 && !paused) previous = media
-                        status.value = "${media.size - skipped} photos checked · ${known.size} groups" +
+                        status.value = "${media.size - skipped} saved photos · ${known.size} groups" +
                             if (skipped > 0) " · $skipped unavailable" else ""
                     } catch (e: CancellationException) {
                         throw e
@@ -396,18 +502,16 @@ internal class FaceGalleryIndex(private val context: Context) {
                     }
                 }
             }
-        }
     }
 
     private fun photos(): Map<Long, String> {
-        val columns = mutableListOf("_id", "date_modified", "_size")
-        if (Build.VERSION.SDK_INT >= 30) columns.add(MediaStore.MediaColumns.GENERATION_MODIFIED)
+        val columns = listOf("_id") + stampColumns
         val media = linkedMapOf<Long, String>()
         val cursor = context.contentResolver.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
             columns.toTypedArray(), null, null, "date_added DESC, _id DESC") ?: error("Gallery unavailable")
         cursor.use {
             while (it.moveToNext()) {
-                media[it.getLong(0)] = (1 until columns.size).joinToString("-") { i -> it.getString(i).orEmpty() }
+                media[it.getLong(0)] = it.photoStamp(1)
             }
         }
         return media

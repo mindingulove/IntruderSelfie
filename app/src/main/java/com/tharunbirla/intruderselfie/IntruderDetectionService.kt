@@ -491,14 +491,14 @@ class IntruderDetectionService : Service() {
             outputStream.write(bytes)
             outputStream.close()
             outputStream = null
-            val faces = FaceEngine.analyze(applicationContext, bytes)
-            recordCapture(uri, fileName, event, capturedAt, light, fix, faces, network, wakeTime, failures, frame.retry)
-
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 contentValues.clear()
                 contentValues.put(MediaStore.MediaColumns.IS_PENDING, 0) // Mark as not pending
                 resolver.update(uri, contentValues, null, null)
             }
+            val faces = PhotoRecognition.capture(applicationContext, uri, bytes)
+            recordCapture(uri, fileName, event, capturedAt, light, fix, faces, network, wakeTime, failures, frame.retry)
+
             ActivityMonitor.captured(this, event, uri, faces.alert)
             if (faces.alertTitle != null && prefs.getBoolean(AppConstants.KEY_ALERT, true)) {
                 runCatching { notifyOtherFace(faces.alertTitle, event) }

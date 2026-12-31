@@ -8,9 +8,9 @@ import java.io.File
 internal class UnlockTagCache(directory: File, profiles: Profiles) {
     private val file = AtomicFile(File(directory, "unlock-tags.json"))
     val issues = mutableMapOf<String, String>()
-    private val version = profiles.toSortedMap().entries.fold(4L) { hash, (name, samples) ->
-        samples.fold(hash * 31 + name.hashCode()) { acc, sample -> acc * 31 + sample.contentHashCode() }
-    }
+    private val version = profileVersion(profiles)
+    val exists get() = file.baseFile.exists()
+    fun delete() = file.delete()
 
     fun read(keys: Set<String>): MutableMap<String, String> {
         val result = mutableMapOf<String, String>()
@@ -37,3 +37,7 @@ internal class UnlockTagCache(directory: File, profiles: Profiles) {
         }
     }
 }
+
+internal fun profileVersion(profiles: Profiles): Long = profiles.toSortedMap().entries.fold(4L) { hash, (name, samples) ->
+        samples.fold(hash * 31 + name.hashCode()) { acc, sample -> acc * 31 + sample.contentHashCode() }
+    }

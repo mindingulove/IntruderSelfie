@@ -87,13 +87,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .collectLatest { (photos, revision) ->
                 if (photos.isEmpty()) {
                     _automaticTags.value = emptyMap()
+                    qualityIssues.value = emptyMap()
                     return@collectLatest
                 }
                 try {
                     val profiles = FaceEngine.profiles(context)
-                    val cache = UnlockTagCache(context.noBackupFilesDir, profiles)
-                    val tags = cache.read(photos.map { it.markKey }.toSet())
-                    qualityIssues.value = cache.issues.toMap()
+                    val version = profileVersion(profiles)
+                    val store = PhotoRecognition.store(context)
+                    val legacy = UnlockTagCache(context.noBackupFilesDir, profiles)
+                    if (legacy.exists) synchronized(PhotoRecognition) {
+                        val old = legacy.read(photos.mapTo(hashSetOf()) { it.markKey })
+                        store.importTags(photos, old, legacy.issues, version)
+                        legacy.delete()
+                    }
+                    val saved = store.predictions(version)
+                    val tags = mutableMapOf<String, String>()
+                    val issues = mutableMapOf<String, String>()
+                    for (photo in photos) {
+                        val result = saved[photo.uri.lastPathSegment!!.toLong() to photo.stamp] ?: continue
+                        tags[photo.markKey] = result.first
+                        result.second?.let { issues[photo.markKey] = it }
+                    }
+                    qualityIssues.value = issues.toMap()
                     _automaticTags.value = tags.toMap()
                     val failed = mutableMapOf<String, String>()
                     var added = 0
@@ -102,33 +117,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (revision != FaceEngine.revision.value) return@collectLatest
                         if (photo.markKey in tags) continue
                         val (result, issue) = try {
-                            FaceEngine.matchPhoto(context, photo.uri, profiles)
+                            PhotoRecognition.prediction(context, photo, profiles, version)
                         } catch (e: Exception) {
                             failed[photo.markKey] = NOT_RECOGNIZED
                             continue
                         }
-                        if (issue != null) cache.issues[photo.markKey] = issue
+                        if (issue != null) issues[photo.markKey] = issue
                         tags[photo.markKey] = result
                         added++
                         if (added <= 6 || added % 20 == 0) {
-                            qualityIssues.value = cache.issues.toMap()
+                            qualityIssues.value = issues.toMap()
                             _automaticTags.value = tags.toMap()
                         }
-                        if (added % 20 == 0) cache.save(tags)
                     }
-                    qualityIssues.value = cache.issues.toMap()
+                    qualityIssues.value = issues.toMap()
                     _automaticTags.value = tags + failed
-                    cache.save(tags)
                     // Camera captures remain accessible without full photo-library permission.
                     if (!faceGallery.allowed.value && !faceGallery.paused.value) {
                         val confirmed = FaceEngine.profiles(context, confirmedOnly = true)
                         val learning = GalleryLearning(confirmed, prefs)
-                        if (OWNER in confirmed) for (photo in photos) {
-                            if (tags[photo.markKey] != OWNER || photo.markKey in cache.issues) continue
-                            currentCoroutineContext().ensureActive()
-                            val face = runCatching { FaceEngine.galleryScan(context, photo.uri).singleOrNull() }
-                                .getOrNull() ?: continue
-                            learning.consider(photo.uri.lastPathSegment!!.toLong(), face.vector) { face }
+                        if (OWNER in confirmed) {
+                            val eligible = photos.asSequence()
+                                .filter { tags[it.markKey] == OWNER && it.markKey !in issues }
+                                .mapTo(hashSetOf()) { it.uri.lastPathSegment!!.toLong() }
+                            store.collectHighMatches(learning, eligible)
                         }
                         FaceEngine.replaceAutomatic(context, revision, learning.samples)
                     }
@@ -203,7 +215,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 try {
                     if (_labels.value[key] != OWNER) continue
                     val faces = if (picked != null) listOf(picked) else withContext(Dispatchers.IO) {
-                        FaceEngine.scan(context, photo.uri)
+                        PhotoRecognition.faces(context, photo.uri)
                     }
                     if (_labels.value[key] != OWNER) continue
                     val selected = when (faces.size) {
@@ -362,7 +374,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 MediaStore.Images.Media._ID,
                 MediaStore.Images.Media.DATE_ADDED,
                 MediaStore.Images.Media.DATE_TAKEN
-            )
+            ) + stampColumns
 
             // For Android 10+, use RELATIVE_PATH
             val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -399,7 +411,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val dateTaken = cursor.getLong(dateTakenColumn)
                         val finalTimestamp = if (dateTaken > 0) dateTaken else dateAdded
 
-                        images.add(CapturedPhoto(uri = contentUri, timestamp = finalTimestamp))
+                        images.add(CapturedPhoto(uri = contentUri, timestamp = finalTimestamp, stamp = cursor.photoStamp(3)))
                     }
                 }
             } catch (e: Exception) {

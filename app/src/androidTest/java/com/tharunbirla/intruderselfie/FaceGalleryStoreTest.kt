@@ -7,6 +7,59 @@ import org.junit.Test
 import java.nio.file.Files
 
 class FaceGalleryStoreTest {
+    @Test fun capturedRecognitionSurvivesRestartAndGalleryGrouping() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val dir = Files.createTempDirectory(app.cacheDir.toPath(), "capture-cache").toFile()
+        val image = Bitmap.createBitmap(112, 112, Bitmap.Config.ARGB_8888)
+        val face = Candidate(floatArrayOf(1f, 0f), image)
+        val profiles = mapOf("Alex" to listOf(face.vector))
+        val version = profileVersion(profiles)
+        val media = mapOf(1L to "one", 2L to "two")
+        try {
+            FaceGalleryStore(dir).use { store ->
+                store.stage(1, "one", listOf(face))
+                store.predict(1, version, profiles, listOf(face))
+                store.stage(2, "two", emptyList())
+                store.predict(2, version, profiles, emptyList())
+            }
+            FaceGalleryStore(dir).use { store ->
+                assertEquals("Alex" to null, store.predictions(version)[1L to "one"])
+                assertEquals(NOT_RECOGNIZED to "No face detected", store.predictions(version)[2L to "two"])
+                assertTrue(store.predictions(version + 1).isEmpty())
+                assertEquals(mapOf(1L to "one"), store.pending(media))
+                assertTrue(requireNotNull(store.savedFaces(2, "two")).isEmpty())
+                val cached = requireNotNull(store.savedFaces(1, "one"))
+                assertArrayEquals(face.vector, cached.single().vector, 0f)
+                store.group(1, cached, store.groups())
+                assertTrue(store.pending(media).isEmpty())
+                assertEquals(1, store.groups().size)
+                assertEquals("Alex", store.predictions(version)[1L to "one"]?.first)
+                assertNull(store.savedFaces(1, "edited"))
+                assertEquals(mapOf(1L to "edited"), store.pending(mapOf(1L to "edited")))
+                assertTrue(store.predictions(version).isEmpty())
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun legacyPredictionDoesNotPretendFaceCropsExist() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val dir = Files.createTempDirectory(app.cacheDir.toPath(), "legacy-prediction").toFile()
+        val photo = devicePhoto(1).copy(timestamp = 123, stamp = "one")
+        try {
+            FaceGalleryStore(dir).use { store ->
+                store.importTags(listOf(photo), mapOf(photo.markKey to OWNER), emptyMap(), 1)
+                assertEquals(OWNER to null, store.predictions(1)[1L to "one"])
+                assertNull(store.savedFaces(1, "one"))
+                assertTrue(store.filteredPhotos().isEmpty())
+                assertEquals(mapOf(1L to "one"), store.pending(mapOf(1L to "one")))
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun predictionsRefreshWhenSamplesChange() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val dir = Files.createTempDirectory(app.cacheDir.toPath(), "tags-test").toFile()

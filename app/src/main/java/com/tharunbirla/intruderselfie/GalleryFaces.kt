@@ -111,7 +111,7 @@ internal fun GalleryFaces(index: FaceGalleryIndex, busy: Boolean, profiles: Prof
     LaunchedEffect(missing) {
         extra = withContext(Dispatchers.IO) {
             missing.flatMap { (id, photo) ->
-                runCatching { FaceEngine.galleryScan(context, photo.uri) }.getOrDefault(emptyList()).map {
+                runCatching { PhotoRecognition.faces(context, photo.uri, photo.stamp) }.getOrDefault(emptyList()).map {
                     it.copy(photoIds = setOf(id), poorIds = if (it.issue == null) emptySet() else setOf(id))
                 }
             }

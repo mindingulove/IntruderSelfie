@@ -25,7 +25,7 @@ internal fun PhotoLabelDialog(photo: CapturedPhoto, initial: String?, suggestion
     val context = LocalContext.current
     LaunchedEffect(photo.uri) {
         candidates = withContext(Dispatchers.IO) {
-            runCatching { FaceEngine.scan(context, photo.uri) }.getOrDefault(emptyList())
+            runCatching { PhotoRecognition.faces(context, photo.uri) }.getOrDefault(emptyList())
         }
     }
     val label = name.trim().let { if (it.equals(OWNER, true)) OWNER else it }
@@ -71,7 +71,7 @@ internal fun PhotoLabelDialog(photo: CapturedPhoto, initial: String?, suggestion
 // A photo already labeled Me needs an actual sample, never another label-only save.
 @Composable
 internal fun AddMySample(photo: CapturedPhoto, onSaved: () -> Unit,
-                         scan: (android.content.Context, android.net.Uri) -> List<Candidate> = FaceEngine::scan) {
+                         scan: (android.content.Context, android.net.Uri) -> List<Candidate> = { context, uri -> PhotoRecognition.faces(context, uri) }) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var busy by remember(photo.uri) { mutableStateOf(false) }
